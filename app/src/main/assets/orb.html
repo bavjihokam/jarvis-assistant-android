@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent;
+    display: flex; align-items: center; justify-content: center;
+    user-select: none;
+  }
+  #wrap {
+    position: relative; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+  }
+  .aura {
+    position: absolute; width: 82%; height: 82%; border-radius: 50%;
+    background: radial-gradient(circle, var(--aura-a, rgba(240,120,160,0.22)) 0%, var(--aura-b, rgba(190,115,210,0.10)) 56%, transparent 74%);
+    pointer-events: none;
+    transition: background 0.5s ease;
+  }
+  .ring-outer {
+    position: absolute; width: 80%; height: 80%; border-radius: 50%;
+    border: 1.5px solid var(--ring-c, rgba(186, 130, 212, 0.34));
+    pointer-events: none;
+    animation: spinSlow 28s linear infinite;
+  }
+  .ring-inner {
+    position: absolute; width: 73%; height: 73%; border-radius: 50%;
+    border: 1px solid var(--ring-d, rgba(235, 132, 120, 0.24));
+    pointer-events: none;
+    animation: spinRev 18s linear infinite;
+  }
+  canvas { position: relative; z-index: 2; width: 100% !important; height: 100% !important; display: block; }
+  @keyframes spinSlow { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes spinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+</style>
+</head>
+<body>
+<div id="wrap" onclick="window.JarvisOrbBridge && window.JarvisOrbBridge.onOrbTapped()">
+  <div class="aura" id="aura"></div>
+  <div class="ring-outer" id="ringOuter"></div>
+  <div class="ring-inner" id="ringInner"></div>
+</div>
+<script src="three.min.js"></script>
+<script>
+(function() {
+  const wrap = document.getElementById('wrap');
+  const rootEl = document.documentElement;
+
+  const THEME_PALETTES = {
+    sunset: { c1: 0xd9487b, c2: 0xe87347, c3: 0x9b5de5, auraA: 'rgba(232,115,155,0.24)', auraB: 'rgba(198,132,224,0.12)', ringC: 'rgba(182,126,214,0.40)', ringD: 'rgba(232,125,95,0.26)' },
+    light:  { c1: 0x3b82f6, c2: 0x7c3aed, c3: 0x06b6d4, auraA: 'rgba(59,130,246,0.20)',  auraB: 'rgba(124,58,237,0.10)',  ringC: 'rgba(99,102,241,0.36)',  ringD: 'rgba(56,189,248,0.26)' },
+    dark:   { c1: 0x00e5ff, c2: 0xa855f7, c3: 0x38bdf8, auraA: 'rgba(0,229,255,0.26)',   auraB: 'rgba(168,85,247,0.14)',  ringC: 'rgba(0,229,255,0.45)',   ringD: 'rgba(168,85,247,0.30)' },
+    red:    { c1: 0xf43f5e, c2: 0xf97316, c3: 0xfb7185, auraA: 'rgba(244,63,94,0.26)',   auraB: 'rgba(249,115,22,0.14)',  ringC: 'rgba(244,63,94,0.45)',   ringD: 'rgba(251,146,60,0.30)' },
+    custom: { c1: 0xd9487b, c2: 0xe87347, c3: 0x7c3aed, auraA: 'rgba(232,115,155,0.22)', auraB: 'rgba(124,58,237,0.10)',  ringC: 'rgba(182,126,214,0.38)', ringD: 'rgba(232,125,95,0.26)' }
+  };
+
+  let curTheme = THEME_PALETTES.sunset;
+  let stateSpeed = 0.35;
+  let statePulse = 0.025;
+  let audioLevel = 0;
+  let smoothAudio = 0;
+
+  function applyThemeCss(p) {
+    rootEl.style.setProperty('--aura-a', p.auraA);
+    rootEl.style.setProperty('--aura-b', p.auraB);
+    rootEl.style.setProperty('--ring-c', p.ringC);
+    rootEl.style.setProperty('--ring-d', p.ringD);
+  }
+  applyThemeCss(curTheme);
+
+  if (typeof THREE === 'undefined') return;
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+  } catch (e) { return; }
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+  camera.position.z = 4.6;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  wrap.appendChild(renderer.domElement);
+
+  // Soft circular particle sprite texture
+  const spCanvas = document.createElement('canvas');
+  spCanvas.width = 32; spCanvas.height = 32;
+  const sctx = spCanvas.getContext('2d');
+  const g = sctx.createRadialGradient(16, 16, 2, 16, 16, 16);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.55, 'rgba(255,255,255,0.85)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  sctx.fillStyle = g;
+  sctx.fillRect(0, 0, 32, 32);
+  const spriteTex = new THREE.CanvasTexture(spCanvas);
+
+  // Fibonacci sphere + scatter particles for lush dense dotted orb
+  const count = 2100;
+  const positions = new Float32Array(count * 3);
+  const basePos = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 3);
+  const seeds = new Float32Array(count);
+
+  const cA = new THREE.Color(curTheme.c1);
+  const cB = new THREE.Color(curTheme.c2);
+  const cC = new THREE.Color(curTheme.c3);
+  const tmpC = new THREE.Color();
+
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < count; i++) {
+    let r, x, y, z;
+    if (i < count - 90) {
+      const idx = i;
+      const n = count - 90;
+      y = 1 - (idx / (n - 1)) * 2;
+      const rad = Math.sqrt(Math.max(0, 1 - y * y));
+      const theta = goldenAngle * idx + (Math.random() - 0.5) * 0.22;
+      r = 1.24 + (Math.random() - 0.5) * 0.16;
+      x = Math.cos(theta) * rad * r;
+      y = y * r;
+      z = Math.sin(theta) * rad * r;
+    } else {
+      // subtle outer floating dust dots
+      const phi = Math.acos(2 * Math.random() - 1);
+      const theta = Math.random() * Math.PI * 2;
+      r = 1.48 + Math.random() * 0.52;
+      x = r * Math.sin(phi) * Math.cos(theta);
+      y = r * Math.sin(phi) * Math.sin(theta);
+      z = r * Math.cos(phi);
+    }
+    positions[i*3] = basePos[i*3] = x;
+    positions[i*3+1] = basePos[i*3+1] = y;
+    positions[i*3+2] = basePos[i*3+2] = z;
+    seeds[i] = Math.random() * Math.PI * 2;
+  }
+
+  function paintColors() {
+    cA.setHex(curTheme.c1);
+    cB.setHex(curTheme.c2);
+    cC.setHex(curTheme.c3);
+    for (let i = 0; i < count; i++) {
+      const t = (basePos[i*3+1] + 1.4) / 2.8;
+      if (i % 3 === 0) tmpC.copy(cA).lerp(cB, Math.random());
+      else tmpC.copy(cA).lerp(cC, Math.max(0, Math.min(1, t)));
+      colors[i*3] = tmpC.r;
+      colors[i*3+1] = tmpC.g;
+      colors[i*3+2] = tmpC.b;
+    }
+    if (geo.attributes.color) geo.attributes.color.needsUpdate = true;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  paintColors();
+
+  const mat = new THREE.PointsMaterial({
+    size: 0.058,
+    map: spriteTex,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false
+  });
+  const orb = new THREE.Points(geo, mat);
+  scene.add(orb);
+
+  function resize() {
+    const w = wrap.clientWidth || 300;
+    const h = wrap.clientHeight || 300;
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  let t = 0;
+  function animate() {
+    requestAnimationFrame(animate);
+    smoothAudio += (audioLevel - smoothAudio) * 0.16;
+    audioLevel *= 0.92;
+    const spd = stateSpeed + smoothAudio * 2.1;
+    t += 0.016 * spd;
+
+    orb.rotation.y += 0.0055 * spd;
+    orb.rotation.x = Math.sin(t * 0.45) * 0.18;
+
+    const pos = geo.attributes.position.array;
+    const scaleBase = 1 + Math.sin(t * 2.0) * statePulse + smoothAudio * 0.24;
+    for (let i = 0; i < count; i++) {
+      const ripple = 1 + Math.sin(t * 3.2 + seeds[i]) * (0.016 + smoothAudio * 0.09);
+      const s = scaleBase * ripple;
+      pos[i*3] = basePos[i*3] * s;
+      pos[i*3+1] = basePos[i*3+1] * s;
+      pos[i*3+2] = basePos[i*3+2] * s;
+    }
+    geo.attributes.position.needsUpdate = true;
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  window.JarvisOrb = {
+    setState: function(st) {
+      const s = (st || 'off').toLowerCase();
+      if (s === 'off') { stateSpeed = 0.28; statePulse = 0.018; }
+      else if (s === 'standby') { stateSpeed = 0.55; statePulse = 0.03; }
+      else if (s === 'listening') { stateSpeed = 1.25; statePulse = 0.07; }
+      else if (s === 'speaking') { stateSpeed = 1.65; statePulse = 0.10; }
+      else if (s === 'thinking' || s === 'executing') { stateSpeed = 2.0; statePulse = 0.08; }
+      else { stateSpeed = 0.9; statePulse = 0.05; }
+    },
+    setExternalAudio: function(lvl) {
+      audioLevel = Math.max(0, Math.min(1, Number(lvl) || 0));
+    },
+    setTheme: function(name) {
+      const k = (name || 'sunset').toLowerCase();
+      curTheme = THEME_PALETTES[k] || THEME_PALETTES.sunset;
+      applyThemeCss(curTheme);
+      paintColors();
+    },
+    setBackground: function(bg) {
+      document.body.style.background = bg || 'transparent';
+    }
+  };
+})();
+</script>
+</body>
+</html>

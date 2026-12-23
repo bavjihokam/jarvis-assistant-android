@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JARVIS</string>
+    <string name="accessibility_service_description">Provides hands-free UI inspection, WhatsApp/YouTube automation, and approved screen control for JARVIS.</string>
+</resources>

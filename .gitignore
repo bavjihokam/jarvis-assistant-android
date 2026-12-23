@@ -1,0 +1,19 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Large open-source Vosk models (run ./download-models.sh to fetch)
+app/src/main/assets/model-en-us/
+app/src/main/assets/model-spk/
