@@ -354,6 +354,139 @@ object GeminiRestChatClient {
         runQuickPrompt(prefs, instruction, "User's idea / context:\n$idea")
     }
 
+    suspend fun analyzeScreenVision(
+        prefs: JarvisPreferences,
+        imageJpeg: ByteArray,
+        question: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val apiKey = prefs.geminiApiKey
+        if (apiKey.isBlank()) {
+            return@withContext false to "Add your Gemini API key in Settings → Gemini Live API & Model first."
+        }
+        val prompt = """
+            You are JARVIS Screen Eye watching ${prefs.preferredUserName}'s Android phone screen live.
+            Language preference: ${prefs.spokenLanguage}.
+            User question: ${question.ifBlank { "Explain clearly what is on this screen and highlight key details or errors." }}
+            Give a crisp, helpful, natural answer (no markdown asterisks).
+        """.trimIndent()
+        val payload = JsonObject().apply {
+            add("contents", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    add("parts", JsonArray().apply {
+                        add(JsonObject().apply {
+                            add("inlineData", JsonObject().apply {
+                                addProperty("mimeType", "image/jpeg")
+                                addProperty("data", Base64.encodeToString(imageJpeg, Base64.NO_WRAP))
+                            })
+                        })
+                        add(JsonObject().apply { addProperty("text", prompt) })
+                    })
+                })
+            })
+        }
+        var lastError = "Screen vision analysis failed."
+        for (model in REST_MODELS) {
+            val req = buildPostRequest(
+                buildRestUrl(apiKey, model, "generateContent"),
+                apiKey,
+                attachFastGenerationConfig(payload, model).toString()
+            )
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        extractReplyText(body)?.let { return@withContext true to it }
+                    } else {
+                        lastError = "HTTP ${resp.code}: ${extractErrorMessage(body)}"
+                    }
+                }
+            } catch (e: Exception) {
+                lastError = "Network error: ${e.message}"
+            }
+        }
+        false to lastError
+    }
+
+    suspend fun decideAutopilotStep(
+        prefs: JarvisPreferences,
+        goal: String,
+        uiSummary: String,
+        previousSteps: List<String>,
+        screenJpeg: ByteArray? = null
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val apiKey = prefs.geminiApiKey
+        if (apiKey.isBlank()) return@withContext false to "No Gemini API key."
+        val historyBlock = if (previousSteps.isEmpty()) "None yet." else previousSteps.takeLast(8).joinToString("\n")
+        val prompt = """
+            You are JARVIS Universal Multilingual Android Omni-Agent (Auto-Pilot).
+            You understand goals in ANY human language or dialect (Hindi, Hinglish, English, Marwari, Gujarati, Marathi, Punjabi, Tamil, Telugu, Bengali, Urdu, Spanish, Arabic, etc.).
+            Goal: $goal
+            Previous steps executed:
+            $historyBlock
+
+            Current Android UI Tree (each element has #id, type, label, and normalized screen coords @(x,y) on a 0..1000 grid):
+            ${uiSummary.take(4600)}
+
+            STRICT SAFETY: NEVER automate banking, UPI, payment, or PIN apps. If a payment app appears, return action="abort".
+            You can also SEE the live screenshot attached! Use BOTH the screenshot and UI Tree to choose the exact next action.
+            Return ONLY raw valid JSON (no markdown fences) with exact keys:
+            {
+              "action": "open_app" | "click" | "tap_xy" | "tap_first_item" | "long_press" | "type" | "scroll" | "swipe" | "back" | "home" | "wait" | "done" | "abort",
+              "app_name": "",
+              "element_id": 0,
+              "target_name": "",
+              "x": 500,
+              "y": 500,
+              "text": "",
+              "direction": "down",
+              "reason": "Short 6-word explanation in user's language"
+            }
+            SMART RULES:
+            - To play the first video/post/reel on a feed (YouTube, Instagram, Spotify, Chrome), use action="tap_first_item" OR action="tap_xy" directly on the visible video/post thumbnail (NEVER click the top-left app logo or filter chips!).
+            - Use action="tap_xy" with exact visual x,y (0..1000) whenever a button/thumbnail is visible in the screenshot even if missing from the UI tree!
+            - Use action="click" with element_id (#1, #2...) or target_name for clear buttons/tabs/chats.
+            - Use action="type" to enter text (automatically presses Search/Send/Enter).
+            - Use action="done" ONLY when the goal is truly visible & completed on screen!
+        """.trimIndent()
+        val parts = JsonArray().apply {
+            if (screenJpeg != null && screenJpeg.isNotEmpty()) {
+                add(JsonObject().apply {
+                    add("inlineData", JsonObject().apply {
+                        addProperty("mimeType", "image/jpeg")
+                        addProperty("data", Base64.encodeToString(screenJpeg, Base64.NO_WRAP))
+                    })
+                })
+            }
+            add(JsonObject().apply { addProperty("text", prompt) })
+        }
+        val payload = JsonObject().apply {
+            add("contents", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    add("parts", parts)
+                })
+            })
+        }
+        for (model in REST_MODELS) {
+            val req = buildPostRequest(
+                buildRestUrl(apiKey, model, "generateContent"),
+                apiKey,
+                attachFastGenerationConfig(payload, model).toString()
+            )
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        extractReplyText(body)?.let { return@withContext true to it }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        false to "Auto-Pilot decision failed."
+    }
+
     private fun buildPayload(
         prefs: JarvisPreferences,
         memoryDb: MemoryDatabase,

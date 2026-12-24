@@ -85,6 +85,32 @@ data class ChecklistEntry(
     val createdAt: Long
 )
 
+data class MacroRecord(
+    val id: Long,
+    val name: String,
+    val stepsJson: String,
+    val createdAt: Long
+)
+
+data class SmartTriggerItem(
+    val id: Long,
+    val name: String,
+    val triggerType: String, // "wifi", "bluetooth", "geofence", "app_limit"
+    val conditionValue: String,
+    val actionType: String,  // "smart_mode", "open_app", "speak", "driving_hud", "focus_mode", "dnd_on", "ring_silent", "ring_normal"
+    val actionPayload: String,
+    val enabled: Boolean,
+    val createdAt: Long
+)
+
+data class KnowledgeDocItem(
+    val id: Long,
+    val title: String,
+    val sourceType: String, // "PDF", "TEXT", "NOTE"
+    val content: String,
+    val createdAt: Long
+)
+
 class MemoryDatabase(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
@@ -149,6 +175,45 @@ class MemoryDatabase(context: Context) :
         createV3Tables(db)
         createV4Tables(db)
         createV5Tables(db)
+        createV6Tables(db)
+    }
+
+    private fun createV6Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS macros (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS smart_triggers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                trigger_type TEXT NOT NULL,
+                condition_value TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                action_payload TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS knowledge_docs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                source_type TEXT NOT NULL DEFAULT 'NOTE',
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createV5Tables(db: SQLiteDatabase) {
@@ -294,6 +359,9 @@ class MemoryDatabase(context: Context) :
         }
         if (oldVersion < 5) {
             createV5Tables(db)
+        }
+        if (oldVersion < 6) {
+            createV6Tables(db)
         }
     }
 
@@ -946,8 +1014,119 @@ class MemoryDatabase(context: Context) :
         return null
     }
 
+    // ==================== MACROS (v6.0) ====================
+    fun saveMacro(name: String, stepsJson: String): Long {
+        val clean = name.trim().ifEmpty { "Macro ${System.currentTimeMillis() % 1000}" }
+        writableDatabase.delete("macros", "LOWER(name) = ?", arrayOf(clean.lowercase()))
+        val cv = ContentValues().apply {
+            put("name", clean)
+            put("steps_json", stepsJson)
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("macros", null, cv)
+    }
+
+    fun getMacros(): List<MacroRecord> {
+        val list = mutableListOf<MacroRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, name, steps_json, created_at FROM macros ORDER BY created_at DESC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(MacroRecord(c.getLong(0), c.getString(1), c.getString(2), c.getLong(3)))
+            }
+        }
+        return list
+    }
+
+    fun findMacroByName(query: String): MacroRecord? {
+        val q = query.trim().lowercase()
+        return getMacros().firstOrNull {
+            it.name.lowercase() == q || it.name.lowercase().contains(q) || q.contains(it.name.lowercase())
+        }
+    }
+
+    fun deleteMacro(id: Long) {
+        writableDatabase.delete("macros", "id = ?", arrayOf(id.toString()))
+    }
+
+    // ==================== EVENT-DRIVEN SMART TRIGGERS (v6.0) ====================
+    fun addSmartTrigger(
+        name: String,
+        triggerType: String,
+        conditionValue: String,
+        actionType: String,
+        actionPayload: String
+    ): Long {
+        val cv = ContentValues().apply {
+            put("name", name.trim().ifEmpty { "Smart Trigger" })
+            put("trigger_type", triggerType.lowercase())
+            put("condition_value", conditionValue.trim())
+            put("action_type", actionType.lowercase())
+            put("action_payload", actionPayload.trim())
+            put("enabled", 1)
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("smart_triggers", null, cv)
+    }
+
+    fun getSmartTriggers(): List<SmartTriggerItem> {
+        val list = mutableListOf<SmartTriggerItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, name, trigger_type, condition_value, action_type, action_payload, enabled, created_at FROM smart_triggers ORDER BY id DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    SmartTriggerItem(
+                        c.getLong(0), c.getString(1), c.getString(2), c.getString(3),
+                        c.getString(4), c.getString(5), c.getInt(6) == 1, c.getLong(7)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun setSmartTriggerEnabled(id: Long, enabled: Boolean) {
+        val cv = ContentValues().apply { put("enabled", if (enabled) 1 else 0) }
+        writableDatabase.update("smart_triggers", cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    fun deleteSmartTrigger(id: Long) {
+        writableDatabase.delete("smart_triggers", "id = ?", arrayOf(id.toString()))
+    }
+
+    // ==================== SECOND BRAIN KNOWLEDGE DOCS (v6.0) ====================
+    fun addKnowledgeDoc(title: String, sourceType: String, content: String): Long {
+        val cleanContent = content.trim()
+        if (cleanContent.isEmpty()) return -1L
+        val cv = ContentValues().apply {
+            put("title", title.trim().ifEmpty { "Document" })
+            put("source_type", sourceType.uppercase().ifBlank { "NOTE" })
+            put("content", cleanContent.take(120_000))
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("knowledge_docs", null, cv)
+    }
+
+    fun getKnowledgeDocs(): List<KnowledgeDocItem> {
+        val list = mutableListOf<KnowledgeDocItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, title, source_type, content, created_at FROM knowledge_docs ORDER BY created_at DESC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(KnowledgeDocItem(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4)))
+            }
+        }
+        return list
+    }
+
+    fun deleteKnowledgeDoc(id: Long) {
+        writableDatabase.delete("knowledge_docs", "id = ?", arrayOf(id.toString()))
+    }
+
     companion object {
         private const val DB_NAME = "jarvis_memory.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
     }
 }

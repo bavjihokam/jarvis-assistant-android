@@ -171,9 +171,11 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.speech.tts.TextToSpeech
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.DocumentScanner
@@ -183,6 +185,10 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Newspaper
 import androidx.compose.material.icons.rounded.QueryStats
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Translate
@@ -197,11 +203,18 @@ import com.myjarvis.assistant.ui.contacts.ContactAliasActivity
 import com.myjarvis.assistant.ui.driving.DrivingHudActivity
 import com.myjarvis.assistant.ui.focus.FocusActivity
 import com.myjarvis.assistant.ui.habits.HabitsActivity
+import com.myjarvis.assistant.ui.agent.AutonomousAgentActivity
+import com.myjarvis.assistant.ui.brain.SecondBrainActivity
+import com.myjarvis.assistant.ui.diagnostics.CyberDiagnosticsActivity
+import com.myjarvis.assistant.ui.interpreter.FaceToFaceInterpreterActivity
 import com.myjarvis.assistant.ui.ledger.LedgerActivity
+import com.myjarvis.assistant.ui.macros.MacroStudioActivity
 import com.myjarvis.assistant.ui.memos.VoiceMemoActivity
 import com.myjarvis.assistant.ui.scanner.DocumentScannerActivity
+import com.myjarvis.assistant.ui.sensors.SensorGuardianActivity
 import com.myjarvis.assistant.ui.sos.SosGuardianActivity
 import com.myjarvis.assistant.ui.translator.TranslatorActivity
+import com.myjarvis.assistant.ui.triggers.SmartTriggersActivity
 import com.myjarvis.assistant.ui.usage.UsageStatsActivity
 import com.myjarvis.assistant.ui.vault.PrivateVaultActivity
 import com.myjarvis.assistant.ui.voice.VoiceEnrollmentActivity
@@ -1901,6 +1914,58 @@ fun SettingsTabScreen(
         }
 
         Spacer(modifier = Modifier.height(18.dp))
+        JarvisSectionHeader("Next-Gen Autonomous OS (v6.0)")
+        JarvisCard(padding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+            JarvisSettingsRow(
+                icon = Icons.Rounded.RocketLaunch,
+                title = "Auto-Pilot & Live Screen Eye",
+                subtitle = "Autonomous multi-step UI agent & instant Gemini screen vision",
+                badge = "v6.0",
+                badgeGreen = true,
+                onClick = { context.startActivity(Intent(context, AutonomousAgentActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Dashboard,
+                title = "Telemetry HUD, Gestures & Shield",
+                subtitle = "Iron-Man floating HUD, Shake/Wave/Flip, Anti-Theft & Caller AI",
+                badge = "PRO",
+                badgeGreen = true,
+                onClick = { context.startActivity(Intent(context, SensorGuardianActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.TouchApp,
+                title = "Teach-By-Demo Macro Studio",
+                subtitle = "Record taps & app flows once, replay anytime by voice",
+                onClick = { context.startActivity(Intent(context, MacroStudioActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Bolt,
+                title = "Event-Driven Smart Triggers",
+                subtitle = "Auto-run actions on Wi-Fi, Bluetooth, GPS Geofence & App Limits",
+                onClick = { context.startActivity(Intent(context, SmartTriggersActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.AutoStories,
+                title = "Second Brain (PDF & Docs RAG)",
+                subtitle = "Import PDFs, resumes & notes → voice Q&A with citations",
+                onClick = { context.startActivity(Intent(context, SecondBrainActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.RecordVoiceOver,
+                title = "Face-to-Face Dual Interpreter",
+                subtitle = "180° split-screen live conversation translator for two speakers",
+                onClick = { context.startActivity(Intent(context, FaceToFaceInterpreterActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Radar,
+                title = "Cyber Diagnostics & Sensor Radar",
+                subtitle = "Wi-Fi dBm radar, Metal Detector, Bubble Level & Large File Hunter",
+                showDivider = false,
+                onClick = { context.startActivity(Intent(context, CyberDiagnosticsActivity::class.java)) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
         JarvisSectionHeader("Personal OS Suite (v5.0)")
         JarvisCard(padding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
             JarvisSettingsRow(
@@ -2040,6 +2105,15 @@ fun SettingsTabScreen(
 private fun UpdatesTabScreen() {
     val p = LocalJarvisPalette.current
     val items = listOf(
+        Triple("v6.0 AUTO-PILOT & SCREEN EYE", "Autonomous Visual Agent + Zero-Prompt Screen Vision", "Give multi-step goals (\"Open YouTube & search song\") or ask JARVIS to see & explain your current screen — with strict Privacy Shield blocking payment apps."),
+        Triple("v6.0 IRON-MAN TELEMETRY HUD", "Live floating Net Speed, RAM %, Temp & Voice Waveform", "Toggle a futuristic draggable HUD pill displaying real-time KB/s–MB/s speed, RAM usage, thermals, and an instant Emergency Stop button."),
+        Triple("v6.0 GESTURES & ANTI-THEFT SHIELD", "Double-Shake Wake, Hand Wave, Flip Silence & Intruder Selfie", "Wake JARVIS by shaking twice, wave over proximity sensor, flip face-down to mute, or arm Anti-Theft Guard for siren + silent front-camera intruder capture."),
+        Triple("v6.0 TEACH-BY-DEMO MACROS", "Record screen flows once, replay by voice", "Tap Record Macro, demonstrate steps in any app, save it, and say \"Jarvis run macro <name>\" anytime."),
+        Triple("v6.0 EVENT SMART TRIGGERS", "Bluetooth, Wi-Fi, GPS Geofence & App Time-Limit Guard", "Auto-launch Driving HUD when earbuds connect, silence phone at office GPS, or launch Focus Mode when Instagram crosses 30 minutes."),
+        Triple("v6.0 SECOND BRAIN (LOCAL RAG)", "Import PDFs, Resumes & Study Notes for Voice Q&A", "Local chunk indexing with Gemini Vision PDF OCR — ask JARVIS about your own documents and get cited answers."),
+        Triple("v6.0 CALLER INTELLIGENCE", "Incoming Caller Brief Card & Post-Call Follow-Up", "Displays Memory Core notes about callers when the phone rings and offers 1-tap +15m follow-up reminders when calls end."),
+        Triple("v6.0 DUAL-SCREEN INTERPRETER", "180° Face-to-Face Live Voice Conversation Translator", "Split-screen translator with rotated guest panel and live bidirectional speech translation in 14 languages."),
+        Triple("v6.0 CYBER DIAGNOSTICS LAB", "Wi-Fi Radar, Metal Detector, Bubble Level & Storage Hunter", "Inspect Wi-Fi dBm/IP/speed, detect magnetic fields in µT, level surfaces with gyroscope, and hunt 50MB+ storage hogs."),
         Triple("DOC & BILL SCANNER", "Gemini Vision OCR with 1-tap smart actions", "Snap any receipt, UPI bill, visiting card, or handwritten page to auto-log expenses, save contacts, or set reminders."),
         Triple("SOS GUARDIAN", "100% offline emergency GPS SMS, siren & strobe", "Say \"Jarvis SOS\" or tap the SOS shield to send your live Google Maps location & battery level to emergency guardians."),
         Triple("DRIVING HUD", "Big-button dark cockpit with live GPS speed", "Hands-free car & bike mode featuring a live km/h speedometer, giant mic orb, offline media deck, and 1-tap navigation."),
@@ -2116,8 +2190,8 @@ private fun LanguagePickerDialog(
 ) {
     val p = LocalJarvisPalette.current
     val langs = listOf(
-        "English", "Hindi", "Hinglish", "Telugu", "Tamil",
-        "Kannada", "Malayalam", "Bengali", "Marathi", "Gujarati", "Punjabi"
+        "Auto-Detect (Any Language)", "Hinglish", "Hindi", "English", "Marwari / Rajasthani",
+        "Telugu", "Tamil", "Kannada", "Malayalam", "Bengali", "Marathi", "Gujarati", "Punjabi", "Urdu"
     )
     AlertDialog(
         onDismissRequest = onDismiss,

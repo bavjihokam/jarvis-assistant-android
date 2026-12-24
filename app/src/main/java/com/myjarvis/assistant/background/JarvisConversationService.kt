@@ -33,13 +33,17 @@ import androidx.core.app.NotificationCompat
 import com.myjarvis.assistant.JarvisApp
 import com.myjarvis.assistant.R
 import com.myjarvis.assistant.automation.BatteryGuardianMonitor
+import com.myjarvis.assistant.automation.CallerGuardianMonitor
 import com.myjarvis.assistant.automation.JarvisToolExecutor
 import com.myjarvis.assistant.automation.LocalFastPathRouter
+import com.myjarvis.assistant.automation.SensorGestureGuardian
+import com.myjarvis.assistant.automation.SmartTriggerMonitor
 import com.myjarvis.assistant.camera.CameraVisionController
 import com.myjarvis.assistant.core.JarvisRuntimeState
 import com.myjarvis.assistant.data.model.ConversationState
 import com.myjarvis.assistant.gemini.GeminiLiveClient
 import com.myjarvis.assistant.overlay.FloatingOverlayManager
+import com.myjarvis.assistant.overlay.TelemetryHudOverlay
 import com.myjarvis.assistant.ui.home.MainActivity
 import com.myjarvis.assistant.voice.VoskModelManager
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +68,10 @@ class JarvisConversationService : Service() {
     private lateinit var geminiClient: GeminiLiveClient
     private lateinit var toolExecutor: JarvisToolExecutor
     private lateinit var overlayManager: FloatingOverlayManager
+    private lateinit var telemetryHud: TelemetryHudOverlay
+    private lateinit var sensorGuardian: SensorGestureGuardian
+    private lateinit var callerGuardian: CallerGuardianMonitor
+    private lateinit var smartTriggerMonitor: SmartTriggerMonitor
     private lateinit var fastPathRouter: LocalFastPathRouter
     private lateinit var cameraVision: CameraVisionController
 
@@ -100,7 +108,16 @@ class JarvisConversationService : Service() {
         super.onCreate()
         val app = JarvisApp.instance
         overlayManager = FloatingOverlayManager(this, app.prefs)
+        telemetryHud = TelemetryHudOverlay(this)
         fastPathRouter = LocalFastPathRouter(this, app.prefs)
+        sensorGuardian = SensorGestureGuardian(
+            context = this,
+            onWakeRequested = { mainHandler.post { startLiveConversation() } },
+            onSilenceRequested = { mainHandler.post { enterStandbyMode() } },
+            onSpeakLocal = { msg -> fastPathRouter.speakLocal(msg) }
+        )
+        callerGuardian = CallerGuardianMonitor(this)
+        smartTriggerMonitor = SmartTriggerMonitor(this) { msg -> fastPathRouter.speakLocal(msg) }
         cameraVision = CameraVisionController(this) { jpeg ->
             JarvisRuntimeState.latestScreenFrameJpeg = jpeg
             JarvisRuntimeState.latestScreenFrameTimeMs = System.currentTimeMillis()
@@ -123,6 +140,12 @@ class JarvisConversationService : Service() {
         try {
             registerReceiver(batteryGuardianReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         } catch (_: Exception) {
+        }
+        sensorGuardian.startOrRefresh()
+        callerGuardian.start()
+        smartTriggerMonitor.start()
+        if (app.prefs.telemetryHudEnabled) {
+            mainHandler.post { telemetryHud.show() }
         }
     }
 
@@ -165,6 +188,12 @@ class JarvisConversationService : Service() {
             }
             ACTION_REFRESH_OVERLAY -> mainHandler.post {
                 if (JarvisApp.instance.prefs.overlayEnabled) overlayManager.show() else overlayManager.hide()
+            }
+            ACTION_REFRESH_TELEMETRY_HUD -> mainHandler.post {
+                if (JarvisApp.instance.prefs.telemetryHudEnabled) telemetryHud.show() else telemetryHud.hide()
+            }
+            ACTION_REFRESH_SENSORS -> {
+                sensorGuardian.startOrRefresh()
             }
         }
         return START_STICKY
@@ -729,6 +758,10 @@ class JarvisConversationService : Service() {
 
     override fun onDestroy() {
         try { unregisterReceiver(batteryGuardianReceiver) } catch (_: Exception) {}
+        try { sensorGuardian.stop() } catch (_: Exception) {}
+        try { callerGuardian.stop() } catch (_: Exception) {}
+        try { smartTriggerMonitor.stop() } catch (_: Exception) {}
+        try { mainHandler.post { telemetryHud.hide() } } catch (_: Exception) {}
         stopEverything()
         fastPathRouter.shutdown()
         scope.cancel()
@@ -752,6 +785,8 @@ class JarvisConversationService : Service() {
         const val ACTION_FLIP_CAMERA_VISION = "com.myjarvis.assistant.FLIP_CAMERA_VISION"
         const val ACTION_STOP_CAMERA_VISION = "com.myjarvis.assistant.STOP_CAMERA_VISION"
         const val ACTION_REFRESH_OVERLAY = "com.myjarvis.assistant.REFRESH_OVERLAY"
+        const val ACTION_REFRESH_TELEMETRY_HUD = "com.myjarvis.assistant.REFRESH_TELEMETRY_HUD"
+        const val ACTION_REFRESH_SENSORS = "com.myjarvis.assistant.REFRESH_SENSORS"
 
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_PROJECTION_CODE = "extra_proj_code"

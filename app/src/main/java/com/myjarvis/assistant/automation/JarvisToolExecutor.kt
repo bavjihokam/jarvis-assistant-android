@@ -158,6 +158,32 @@ class JarvisToolExecutor(
                         "share_last_photo" -> shareLatestPhoto()
                         "calculate" -> result(true, LocalFastPathRouter.tryOfflineMath(v.lowercase()) ?: "Could not compute '$v'")
                         "smart_mode" -> result(true, LocalFastPathRouter.applySmartMode(context, v.ifBlank { "cinema" }))
+                        "toggle_telemetry_hud" -> {
+                            val enable = when (v.lowercase()) {
+                                "off", "false", "0", "hide" -> false
+                                "on", "true", "1", "show" -> true
+                                else -> !prefs.telemetryHudEnabled
+                            }
+                            prefs.telemetryHudEnabled = enable
+                            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_TELEMETRY_HUD
+                            )
+                            result(true, if (enable) "Iron-Man Telemetry HUD enabled on screen." else "Telemetry HUD hidden.")
+                        }
+                        "anti_theft_on" -> {
+                            prefs.antiTheftArmed = true
+                            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_SENSORS
+                            )
+                            result(true, "Anti-Theft Pocket & Charger Guard ARMED! Intruder alarm & front-camera capture ready.")
+                        }
+                        "anti_theft_off" -> {
+                            SensorGestureGuardian.disarmAlarm(context)
+                            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_SENSORS
+                            )
+                            result(true, "Anti-Theft Guard disarmed.")
+                        }
                         "stream_volume" -> {
                             val parts = v.split(":")
                             val st = parts.getOrNull(0)?.ifBlank { "media" } ?: "media"
@@ -227,6 +253,37 @@ class JarvisToolExecutor(
                     else -> addReminderTool(call.args.str("title").ifBlank { "JARVIS Reminder" }, (call.args.int("duration_seconds", 600) / 60).coerceAtLeast(1))
                 }
                 "screen_automation" -> when (val act = call.args.str("action").lowercase()) {
+                    "analyze_screen_vision" -> {
+                        val acc = JarvisAccessibilityService.instance
+                            ?: return@withContext result(false, "Enable Accessibility Service to use Live Screen Eye.")
+                        val question = call.args.str("target_name").ifBlank { call.args.str("text") }
+                        val jpeg = acc.captureScreenJpegSuspend()
+                            ?: return@withContext result(false, "Could not capture screen (or Privacy Shield blocked a sensitive app).")
+                        val (ok, ans) = com.myjarvis.assistant.gemini.GeminiRestChatClient.analyzeScreenVision(prefs, jpeg, question)
+                        result(ok, ans)
+                    }
+                    "autopilot_goal" -> {
+                        val goal = call.args.str("target_name").ifBlank { call.args.str("text") }
+                        result(true, AutonomousAgentEngine.startGoal(context, goal))
+                    }
+                    "autopilot_stop" -> result(true, AutonomousAgentEngine.stop())
+                    "record_macro_start" -> result(true, MacroRecorderManager.startRecording())
+                    "record_macro_stop" -> {
+                        val name = call.args.str("text").ifBlank { call.args.str("target_name") }.ifBlank { null }
+                        result(true, MacroRecorderManager.stopRecording(name))
+                    }
+                    "run_macro" -> {
+                        val macroName = call.args.str("target_name").ifBlank { call.args.str("text") }
+                        val macro = memoryDb.findMacroByName(macroName)
+                        if (macro != null) result(true, MacroRecorderManager.replayMacro(context, macro))
+                        else result(false, "No saved macro found matching '$macroName'.")
+                    }
+                    "tap_first_item", "play_first_video" -> {
+                        val acc = JarvisAccessibilityService.instance
+                            ?: return@withContext result(false, "Enable Accessibility Service to tap feed items.")
+                        val (ok, msg) = acc.tapFirstContentItem(call.args.str("target_name"))
+                        result(ok, msg)
+                    }
                     "inspect" -> inspectScreen()
                     "read_screen_text" -> {
                         val acc = JarvisAccessibilityService.instance
@@ -281,6 +338,10 @@ class JarvisToolExecutor(
                 "memory_action" -> when (call.args.str("action").lowercase()) {
                     "get" -> getMemories()
                     "forget" -> forgetMemory(call.args.str("content"))
+                    "ask_docs" -> {
+                        val (ok, ans) = com.myjarvis.assistant.data.rag.SecondBrainEngine.askSecondBrain(call.args.str("content"))
+                        result(ok, ans)
+                    }
                     else -> saveMemory(call.args.str("category").ifBlank { "fact" }, call.args.str("content"))
                 }
                 "expense_action" -> when (call.args.str("action").lowercase()) {
@@ -327,6 +388,34 @@ class JarvisToolExecutor(
                         )
                         result(true, "Opened JARVIS Driving Hands-Free HUD.")
                     }
+                    "open_interpreter" -> {
+                        context.startActivity(
+                            Intent(context, com.myjarvis.assistant.ui.interpreter.FaceToFaceInterpreterActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result(true, "Opened Face-to-Face Dual-Screen Live Interpreter.")
+                    }
+                    "open_diagnostics" -> {
+                        context.startActivity(
+                            Intent(context, com.myjarvis.assistant.ui.diagnostics.CyberDiagnosticsActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result(true, "Opened JARVIS Cyber Diagnostics & Sensor Radar Lab.")
+                    }
+                    "open_second_brain" -> {
+                        context.startActivity(
+                            Intent(context, com.myjarvis.assistant.ui.brain.SecondBrainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result(true, "Opened JARVIS Second Brain Document Library.")
+                    }
+                    "open_autopilot" -> {
+                        context.startActivity(
+                            Intent(context, com.myjarvis.assistant.ui.agent.AutonomousAgentActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result(true, "Opened JARVIS Autonomous Auto-Pilot Mission Control.")
+                    }
                     "go_to_background" -> goToBackground()
                     "complete_task" -> completeTask(call.args.str("text").ifBlank { "Task completed" })
                     else -> result(false, "Unknown personal_os_action: ${call.args.str("action")}")
@@ -339,22 +428,121 @@ class JarvisToolExecutor(
         }
     }
 
-    private fun openApp(name: String): JsonObject {
+    private fun startActivityReliable(intent: Intent) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        val launchedViaAcc = JarvisAccessibilityService.instance?.launchAppIntent(intent) == true
+        if (!launchedViaAcc) {
+            context.startActivity(intent)
+        }
+    }
+
+    private suspend fun openApp(name: String): JsonObject {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(intent, 0)
-        val target = name.trim().lowercase()
-        val match = apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase() == target
-        } ?: apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase().contains(target)
+        val raw = name.trim().lowercase()
+        val compact = raw.replace(Regex("[^a-z0-9]"), "")
+
+        val aliasMap = mapOf(
+            "insta" to listOf("com.instagram.android", "instagram"),
+            "instagram" to listOf("com.instagram.android", "instagram"),
+            "yt" to listOf("com.google.android.youtube", "youtube"),
+            "youtube" to listOf("com.google.android.youtube", "youtube"),
+            "wp" to listOf("com.whatsapp", "whatsapp"),
+            "wa" to listOf("com.whatsapp", "whatsapp"),
+            "whatsapp" to listOf("com.whatsapp", "whatsapp"),
+            "whatsappbusiness" to listOf("com.whatsapp.w4b", "whatsapp business"),
+            "fb" to listOf("com.facebook.katana", "facebook"),
+            "facebook" to listOf("com.facebook.katana", "facebook"),
+            "chrome" to listOf("com.android.chrome", "chrome"),
+            "browser" to listOf("com.android.chrome", "browser", "chrome"),
+            "playstore" to listOf("com.android.vending", "play store"),
+            "store" to listOf("com.android.vending", "play store"),
+            "settings" to listOf("com.android.settings", "settings"),
+            "setting" to listOf("com.android.settings", "settings"),
+            "camera" to listOf("com.oplus.camera", "com.android.camera", "camera"),
+            "gallery" to listOf("com.coloros.gallery3d", "com.google.android.apps.photos", "photos", "gallery"),
+            "photos" to listOf("com.google.android.apps.photos", "com.coloros.gallery3d", "photos", "gallery"),
+            "files" to listOf("com.coloros.filemanager", "com.google.android.apps.nbu.files", "my files", "files"),
+            "filemanager" to listOf("com.coloros.filemanager", "com.google.android.apps.nbu.files", "files"),
+            "calc" to listOf("com.coloros.calculator", "com.google.android.calculator", "calculator"),
+            "calculator" to listOf("com.coloros.calculator", "com.google.android.calculator", "calculator"),
+            "clock" to listOf("com.coloros.alarmclock", "com.google.android.deskclock", "clock"),
+            "contacts" to listOf("com.google.android.contacts", "com.android.contacts", "contacts"),
+            "phone" to listOf("com.google.android.dialer", "com.android.dialer", "phone"),
+            "dialer" to listOf("com.google.android.dialer", "com.android.dialer", "phone"),
+            "messages" to listOf("com.google.android.apps.messaging", "messages"),
+            "sms" to listOf("com.google.android.apps.messaging", "messages"),
+            "gmail" to listOf("com.google.android.gm", "gmail"),
+            "mail" to listOf("com.google.android.gm", "gmail"),
+            "maps" to listOf("com.google.android.apps.maps", "maps"),
+            "googlemaps" to listOf("com.google.android.apps.maps", "maps"),
+            "spotify" to listOf("com.spotify.music", "spotify"),
+            "tg" to listOf("org.telegram.messenger", "telegram"),
+            "telegram" to listOf("org.telegram.messenger", "telegram"),
+            "snap" to listOf("com.snapchat.android", "snapchat"),
+            "snapchat" to listOf("com.snapchat.android", "snapchat"),
+            "twitter" to listOf("com.twitter.android", "x"),
+            "calendar" to listOf("com.google.android.calendar", "calendar"),
+            "notes" to listOf("com.coloros.note", "com.google.android.keep", "notes", "keep")
+        )
+
+        val candidates = aliasMap[compact] ?: listOf(raw, compact)
+        // 1. Direct package launch if candidate matches an installed package
+        var resolvedPkg: String? = null
+        var resolvedLabel: String = name
+        for (c in candidates) {
+            if (c.contains(".")) {
+                val li = pm.getLaunchIntentForPackage(c)
+                if (li != null) {
+                    resolvedPkg = c
+                    resolvedLabel = try {
+                        pm.getApplicationLabel(pm.getApplicationInfo(c, 0)).toString()
+                    } catch (_: Exception) { name }
+                    break
+                }
+            }
         }
-        if (match == null) return result(false, "App '$name' not found on device")
-        val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
-            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ?: return result(false, "Cannot launch '$name'")
-        context.startActivity(launch)
-        return result(true, "Opened ${match.loadLabel(pm)}")
+        // 2. Label exact / contains / space-stripped / package contains match
+        if (resolvedPkg == null) {
+            val match = apps.firstOrNull {
+                val lbl = it.loadLabel(pm).toString().lowercase()
+                val lblCompact = lbl.replace(Regex("[^a-z0-9]"), "")
+                lbl == raw || lblCompact == compact || candidates.any { c -> lbl == c || lblCompact == c }
+            } ?: apps.firstOrNull {
+                val lbl = it.loadLabel(pm).toString().lowercase()
+                val lblCompact = lbl.replace(Regex("[^a-z0-9]"), "")
+                val pkg = it.activityInfo.packageName.lowercase()
+                lbl.contains(raw) || (compact.length >= 2 && (lblCompact.contains(compact) || pkg.contains(compact))) ||
+                    candidates.any { c -> lbl.contains(c) }
+            }
+            if (match != null) {
+                resolvedPkg = match.activityInfo.packageName
+                resolvedLabel = match.loadLabel(pm).toString()
+            }
+        }
+
+        if (resolvedPkg == null) {
+            val sample = apps.take(12).joinToString(", ") { it.loadLabel(pm).toString() }
+            return result(false, "App '$name' not found on device. Installed examples: $sample")
+        }
+        if (prefs.privacyShieldEnabled && resolvedPkg in com.myjarvis.assistant.data.model.GeminiConstants.SENSITIVE_PACKAGES) {
+            return result(false, "Privacy Shield blocked opening protected banking/UPI app '$resolvedLabel'.")
+        }
+        val launch = pm.getLaunchIntentForPackage(resolvedPkg)
+            ?: return result(false, "Cannot launch '$resolvedLabel'")
+
+        startActivityReliable(launch)
+
+        // Wait for app to come to foreground & auto-inspect its live UI elements so JARVIS can immediately tap/type!
+        val acc = JarvisAccessibilityService.instance
+        if (acc != null) {
+            delay(1300)
+            val (uiTree, nodes) = acc.inspectScreen(maxItems = 65)
+            val preview = if (nodes.isNotEmpty()) "\nCurrent screen UI:\n${uiTree.take(2600)}" else ""
+            return result(true, "Opened $resolvedLabel ($resolvedPkg).$preview")
+        }
+        return result(true, "Opened $resolvedLabel")
     }
 
     private fun openWebsite(rawUrl: String): JsonObject {
@@ -421,8 +609,27 @@ class JarvisToolExecutor(
 
     private suspend fun searchAndPlayYouTube(query: String): JsonObject {
         if (!prefs.youtubeAutomationEnabled) return result(false, "YouTube automation disabled in Settings")
-        val enc = URLEncoder.encode(query, "UTF-8")
-        // Try fetching top video ID from YouTube search HTML for instant direct playback (no API key needed)
+        val cleanQ = query.trim()
+
+        // Case 1: Empty / generic "first video" request ("YouTube kholo aur pehla video chalao") -> open YouTube Home & tap first real feed video!
+        val isGenericFirst = cleanQ.isEmpty() ||
+            Regex("(?i)^(first|first video|pehla|pehla video|any|any video|top video|home|trending)$").matches(cleanQ)
+        if (isGenericFirst) {
+            val ytLaunch = context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+            if (ytLaunch != null) {
+                startActivityReliable(ytLaunch)
+            } else {
+                startActivityReliable(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com")))
+            }
+            val acc = JarvisAccessibilityService.instance
+                ?: return result(true, "Opened YouTube. Enable Accessibility Service so JARVIS can auto-tap the first video.")
+            delay(2300)
+            val (ok, msg) = acc.tapFirstContentItem("youtube")
+            return result(ok, if (ok) "Opened YouTube and $msg" else "Opened YouTube, could not auto-tap video: $msg")
+        }
+
+        // Case 2: Specific song / video search -> fetch top videoId directly for instant playback!
+        val enc = URLEncoder.encode(cleanQ, "UTF-8")
         var videoId: String? = null
         try {
             val req = Request.Builder()
@@ -446,18 +653,15 @@ class JarvisToolExecutor(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
-            context.startActivity(intent)
+            startActivityReliable(intent)
         } catch (_: Exception) {
-            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivityReliable(Intent(Intent.ACTION_VIEW, uri))
         }
         if (videoId == null) {
-            delay(1800)
-            JarvisAccessibilityService.instance?.tapCoordinates(
-                context.resources.displayMetrics.widthPixels * 0.5f,
-                context.resources.displayMetrics.heightPixels * 0.36f
-            )
+            delay(2300)
+            JarvisAccessibilityService.instance?.tapFirstContentItem("youtube")
         }
-        return result(true, "Playing '$query' on YouTube")
+        return result(true, "Playing '$cleanQ' on YouTube")
     }
 
     private fun searchYouTubeOnly(query: String): JsonObject {
@@ -475,12 +679,17 @@ class JarvisToolExecutor(
         return result(ok, msg)
     }
 
-    private fun playSpotify(query: String): JsonObject {
+    private suspend fun playSpotify(query: String): JsonObject {
         val i = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(query)}"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
-            context.startActivity(i)
-            result(true, "Opened Spotify search for '$query'")
+            startActivityReliable(i)
+            delay(1800)
+            val acc = JarvisAccessibilityService.instance
+            if (acc != null) {
+                val (ok, _) = acc.clickElement(targetName = "Play")
+                if (!ok) acc.clickElement(targetName = query)
+            }
+            result(true, "Opened Spotify for '$query'")
         } catch (_: Exception) {
             result(false, "Spotify is not installed on this device")
         }
@@ -492,8 +701,7 @@ class JarvisToolExecutor(
             ?: return result(false, "Contact '$contactName' not found or Contacts permission missing")
         val cleanPhone = phone.replace(Regex("[^0-9+]"), "").removePrefix("+")
         val uri = Uri.parse("https://api.whatsapp.com/send?phone=$cleanPhone&text=${URLEncoder.encode(message, "UTF-8")}")
-        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        startActivityReliable(Intent(Intent.ACTION_VIEW, uri))
         delay(1700)
         val sent = JarvisAccessibilityService.instance?.tryClickSendInWhatsApp() == true
         return result(
@@ -507,7 +715,7 @@ class JarvisToolExecutor(
             ?: return result(false, "Contact '$contactName' not found or Contacts permission missing")
         val cleanPhone = phone.replace(Regex("[^0-9+]"), "").removePrefix("+")
         val uri = Uri.parse("https://api.whatsapp.com/send?phone=$cleanPhone")
-        context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        startActivityReliable(Intent(Intent.ACTION_VIEW, uri))
         delay(1600)
         val isVideo = callType.equals("video", ignoreCase = true)
         val tapped = JarvisAccessibilityService.instance?.tryTapWhatsAppCall(isVideo) == true
@@ -629,7 +837,7 @@ class JarvisToolExecutor(
             targetName = args.str("target_name").ifBlank { null },
             xNorm = args.optInt("x"),
             yNorm = args.optInt("y"),
-            submit = args.bool("submit", false)
+            submit = args.bool("submit", true)
         )
         return result(ok, msg)
     }

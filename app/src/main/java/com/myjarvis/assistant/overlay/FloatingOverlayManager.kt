@@ -17,6 +17,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.myjarvis.assistant.background.JarvisConversationService
 import com.myjarvis.assistant.core.JarvisRuntimeState
 import com.myjarvis.assistant.data.model.ConversationState
 import com.myjarvis.assistant.data.prefs.JarvisPreferences
@@ -151,14 +152,26 @@ class FloatingOverlayManager(
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
                         val now = System.currentTimeMillis()
-                        if (now - lastTapTime < 340L) {
-                            showProgressCard = !showProgressCard
-                            card.visibility = if (showProgressCard) View.VISIBLE else View.GONE
-                        } else {
+                        if (now - lastTapTime < 360L) {
+                            // Double-tap opens JARVIS MainActivity
                             val open = Intent(context, MainActivity::class.java).apply {
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                             }
                             context.startActivity(open)
+                        } else {
+                            // Single-tap wakes/toggles JARVIS Live Voice RIGHT OVER your current app (zero app switch!)
+                            val st = JarvisRuntimeState.state.value
+                            if (st == ConversationState.OFF || st == ConversationState.STANDBY || st == ConversationState.ERROR) {
+                                JarvisConversationService.sendAction(context, JarvisConversationService.ACTION_START_CONVERSATION)
+                                progressTitle?.text = "JARVIS • LISTENING"
+                                progressStep?.text = "Speak in any language (double-tap to open app)"
+                                card.visibility = View.VISIBLE
+                                showProgressCard = true
+                            } else {
+                                JarvisConversationService.sendAction(context, JarvisConversationService.ACTION_ENTER_STANDBY)
+                                card.visibility = View.GONE
+                                showProgressCard = false
+                            }
                         }
                         lastTapTime = now
                     } else if (prefs.overlayDockEdge != "free") {
@@ -193,6 +206,10 @@ class FloatingOverlayManager(
             progressTitle?.text = "JARVIS • ${state.name}"
             if (!stepText.isNullOrBlank()) {
                 progressStep?.text = stepText
+            }
+            if (state == ConversationState.EXECUTING) {
+                progressCard?.visibility = View.VISIBLE
+                showProgressCard = true
             }
         }
     }

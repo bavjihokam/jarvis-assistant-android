@@ -250,6 +250,31 @@ class JarvisPreferences(context: Context) {
         get() = prefs.getInt(KEY_BATT_LOW_LIMIT, 20)
         set(value) = prefs.edit().putInt(KEY_BATT_LOW_LIMIT, value.coerceIn(10, 35)).apply()
 
+    // v6.0 Upgrades: Telemetry HUD, Air Gestures, Anti-Theft, Caller Guardian
+    var telemetryHudEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TELEMETRY_HUD, false)
+        set(value) = prefs.edit().putBoolean(KEY_TELEMETRY_HUD, value).apply()
+
+    var shakeWakeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SHAKE_WAKE, false)
+        set(value) = prefs.edit().putBoolean(KEY_SHAKE_WAKE, value).apply()
+
+    var proximityWaveEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PROXIMITY_WAVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_PROXIMITY_WAVE, value).apply()
+
+    var flipSilenceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLIP_SILENCE, false)
+        set(value) = prefs.edit().putBoolean(KEY_FLIP_SILENCE, value).apply()
+
+    var antiTheftArmed: Boolean
+        get() = prefs.getBoolean(KEY_ANTI_THEFT_ARMED, false)
+        set(value) = prefs.edit().putBoolean(KEY_ANTI_THEFT_ARMED, value).apply()
+
+    var callerGuardianEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CALLER_GUARDIAN, true)
+        set(value) = prefs.edit().putBoolean(KEY_CALLER_GUARDIAN, value).apply()
+
     fun clearAllSettings() {
         prefs.edit().clear().apply()
         securePrefs.edit().clear().apply()
@@ -301,5 +326,11 @@ class JarvisPreferences(context: Context) {
         private const val KEY_BATT_GUARD_ENABLED = "battery_guardian_enabled"
         private const val KEY_BATT_CHARGE_LIMIT = "battery_charge_limit_pct"
         private const val KEY_BATT_LOW_LIMIT = "battery_low_alert_pct"
+        private const val KEY_TELEMETRY_HUD = "v6_telemetry_hud_enabled"
+        private const val KEY_SHAKE_WAKE = "v6_shake_wake_enabled"
+        private const val KEY_PROXIMITY_WAVE = "v6_proximity_wave_enabled"
+        private const val KEY_FLIP_SILENCE = "v6_flip_silence_enabled"
+        private const val KEY_ANTI_THEFT_ARMED = "v6_anti_theft_armed"
+        private const val KEY_CALLER_GUARDIAN = "v6_caller_guardian_enabled"
     }
 }

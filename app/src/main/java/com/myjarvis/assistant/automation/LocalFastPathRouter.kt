@@ -88,6 +88,80 @@ class LocalFastPathRouter(
             return "Launched JARVIS Driving Hands-Free HUD."
         }
 
+        // 0b2. v6.0 Autonomous OS Fast-Path (Auto-Pilot Stop, Telemetry HUD, Anti-Theft, Macros, Diagnostics, Interpreter)
+        if (Regex("\\b(stop autopilot|autopilot band|stop auto pilot|stop agent)\\b").containsMatchIn(q)) {
+            return AutonomousAgentEngine.stop()
+        }
+        if (Regex("\\b(play first video|first video play|pehla video chalao|first video chalao|pehla video play|tap first item|पहला वीडियो|फर्स्ट वीडियो)\\b").containsMatchIn(q)) {
+            val acc = JarvisAccessibilityService.instance
+                ?: return "Enable Accessibility Service to tap the first video."
+            val (_, msg) = acc.tapFirstContentItem()
+            return msg
+        }
+        if (Regex("\\b(telemetry hud on|hud on|show hud|sci fi hud)\\b").containsMatchIn(q)) {
+            prefs.telemetryHudEnabled = true
+            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_TELEMETRY_HUD
+            )
+            return "Iron-Man Telemetry HUD enabled."
+        }
+        if (Regex("\\b(telemetry hud off|hud off|hide hud|hud band)\\b").containsMatchIn(q)) {
+            prefs.telemetryHudEnabled = false
+            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_TELEMETRY_HUD
+            )
+            return "Telemetry HUD hidden."
+        }
+        if (Regex("\\b(anti theft on|arm anti theft|pocket guard on|intruder guard on)\\b").containsMatchIn(q)) {
+            prefs.antiTheftArmed = true
+            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_SENSORS
+            )
+            return "Anti-Theft Pocket & Charger Guard ARMED!"
+        }
+        if (Regex("\\b(anti theft off|disarm anti theft|stop anti theft|pocket guard off)\\b").containsMatchIn(q)) {
+            SensorGestureGuardian.disarmAlarm(context)
+            com.myjarvis.assistant.background.JarvisConversationService.sendAction(
+                context, com.myjarvis.assistant.background.JarvisConversationService.ACTION_REFRESH_SENSORS
+            )
+            return "Anti-Theft Guard disarmed."
+        }
+        if (Regex("\\b(start recording macro|record macro|macro record karo)\\b").containsMatchIn(q)) {
+            return MacroRecorderManager.startRecording()
+        }
+        if (Regex("\\b(stop recording macro|stop macro|macro band karo)\\b").containsMatchIn(q)) {
+            MacroRecorderManager.stopReplay()
+            return if (MacroRecorderManager.isRecording.value) MacroRecorderManager.stopRecording() else "Macro stopped."
+        }
+        val runMacroMatch = Regex("(?:run macro|play macro|macro chalao)\\s+(.+)").find(q)
+        if (runMacroMatch != null) {
+            val mName = runMacroMatch.groupValues[1].trim()
+            val macro = JarvisApp.instance.memoryDb.findMacroByName(mName)
+            return if (macro != null) MacroRecorderManager.replayMacro(context, macro)
+            else "No saved macro found matching '$mName'."
+        }
+        if (Regex("\\b(face to face|dual translator|live interpreter)\\b").containsMatchIn(q)) {
+            context.startActivity(
+                Intent(context, com.myjarvis.assistant.ui.interpreter.FaceToFaceInterpreterActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return "Opened Face-to-Face Dual-Screen Interpreter."
+        }
+        if (Regex("\\b(network radar|metal detector|cyber diagnostics|sensor lab|large files)\\b").containsMatchIn(q)) {
+            context.startActivity(
+                Intent(context, com.myjarvis.assistant.ui.diagnostics.CyberDiagnosticsActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return "Opened JARVIS Cyber Diagnostics & Sensor Radar Lab."
+        }
+        if (Regex("\\b(open second brain|my documents|second brain)\\b").containsMatchIn(q)) {
+            context.startActivity(
+                Intent(context, com.myjarvis.assistant.ui.brain.SecondBrainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return "Opened JARVIS Second Brain Document Library."
+        }
+
         // 0c. Voice Habit Logging & Status ("jarvis workout done", "drank water", "aaj ki habits")
         if (Regex("\\b(aaj ki habits|my habits|habit status|habits progress)\\b").containsMatchIn(q)) {
             val today = com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()
