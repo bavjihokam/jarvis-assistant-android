@@ -77,6 +77,14 @@ data class VaultEntryItem(
     val createdAt: Long
 )
 
+data class ChecklistEntry(
+    val id: Long,
+    val listName: String,
+    val itemText: String,
+    val done: Boolean,
+    val createdAt: Long
+)
+
 class MemoryDatabase(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
@@ -140,6 +148,21 @@ class MemoryDatabase(context: Context) :
         db.insert("chat_sessions", null, cv)
         createV3Tables(db)
         createV4Tables(db)
+        createV5Tables(db)
+    }
+
+    private fun createV5Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS checklist_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                list_name TEXT NOT NULL DEFAULT 'Shopping',
+                item_text TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createV4Tables(db: SQLiteDatabase) {
@@ -268,6 +291,9 @@ class MemoryDatabase(context: Context) :
         }
         if (oldVersion < 4) {
             createV4Tables(db)
+        }
+        if (oldVersion < 5) {
+            createV5Tables(db)
         }
     }
 
@@ -735,6 +761,76 @@ class MemoryDatabase(context: Context) :
         writableDatabase.delete("vault_entries", "id = ?", arrayOf(id.toString()))
     }
 
+    // ==================== VOICE SHOPPING & TO-DO CHECKLIST (v5.3.0) ====================
+    fun addChecklistItems(listName: String, rawItems: String): Int {
+        val listTag = listName.trim().ifBlank { "Shopping" }
+        val parts = rawItems.split(Regex(",|\\band\\b|\\baur\\b|\\n"))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+        var added = 0
+        for (item in parts) {
+            val cv = ContentValues().apply {
+                put("list_name", listTag)
+                put("item_text", item)
+                put("done", 0)
+                put("created_at", System.currentTimeMillis())
+            }
+            if (writableDatabase.insert("checklist_items", null, cv) > 0) added++
+        }
+        return added
+    }
+
+    fun getChecklistItems(listName: String? = null): List<ChecklistEntry> {
+        val out = mutableListOf<ChecklistEntry>()
+        val sql = if (listName.isNullOrBlank()) {
+            "SELECT id, list_name, item_text, done, created_at FROM checklist_items ORDER BY done ASC, created_at DESC"
+        } else {
+            "SELECT id, list_name, item_text, done, created_at FROM checklist_items WHERE LOWER(list_name) = ? ORDER BY done ASC, created_at DESC"
+        }
+        val args = if (listName.isNullOrBlank()) null else arrayOf(listName.trim().lowercase())
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                out.add(ChecklistEntry(c.getLong(0), c.getString(1), c.getString(2), c.getInt(3) == 1, c.getLong(4)))
+            }
+        }
+        return out
+    }
+
+    fun markChecklistItemDone(query: String): String {
+        val q = query.trim().lowercase()
+        val match = getChecklistItems().firstOrNull { !it.done && it.itemText.lowercase().contains(q) }
+            ?: return "No pending checklist item found matching '$query'."
+        val cv = ContentValues().apply { put("done", 1) }
+        writableDatabase.update("checklist_items", cv, "id = ?", arrayOf(match.id.toString()))
+        return "Marked '${match.itemText}' done in ${match.listName} list."
+    }
+
+    fun clearCompletedChecklist(listName: String? = null): Int {
+        return if (listName.isNullOrBlank()) {
+            writableDatabase.delete("checklist_items", "done = 1", null)
+        } else {
+            writableDatabase.delete("checklist_items", "done = 1 AND LOWER(list_name) = ?", arrayOf(listName.trim().lowercase()))
+        }
+    }
+
+    fun buildChecklistSummary(listName: String? = null): String {
+        val items = getChecklistItems(listName)
+        if (items.isEmpty()) return "Your ${listName?.ifBlank { "checklist" } ?: "checklist"} is empty."
+        val pending = items.filter { !it.done }
+        val done = items.filter { it.done }
+        return buildString {
+            if (pending.isNotEmpty()) {
+                append("Pending (${pending.size}): ")
+                append(pending.joinToString(", ") { "${it.itemText} [${it.listName}]" })
+            } else {
+                append("All items completed!")
+            }
+            if (done.isNotEmpty()) {
+                append(" • Completed: ${done.size}")
+            }
+        }
+    }
+
     // ==================== BACKUP & RESTORE ====================
     fun exportBackupJson(prefs: JarvisPreferences): String {
         val root = JsonObject()
@@ -852,6 +948,6 @@ class MemoryDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "jarvis_memory.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
     }
 }

@@ -292,6 +292,16 @@ class JarvisAccessibilityService : AccessibilityService() {
         return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
+    fun scrollExtreme(toTop: Boolean): Boolean {
+        val dir = if (toTop) "up" else "down"
+        var ok = false
+        for (i in 0 until 3) {
+            ok = scrollScreen(dir) || ok
+            Thread.sleep(240)
+        }
+        return ok
+    }
+
     fun pressGlobalKey(key: String): Boolean {
         val action = when (key.lowercase()) {
             "back" -> GLOBAL_ACTION_BACK

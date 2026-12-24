@@ -157,6 +157,19 @@ class JarvisToolExecutor(
                         "open_downloads" -> openDownloadsFolder()
                         "share_last_photo" -> shareLatestPhoto()
                         "calculate" -> result(true, LocalFastPathRouter.tryOfflineMath(v.lowercase()) ?: "Could not compute '$v'")
+                        "smart_mode" -> result(true, LocalFastPathRouter.applySmartMode(context, v.ifBlank { "cinema" }))
+                        "stream_volume" -> {
+                            val parts = v.split(":")
+                            val st = parts.getOrNull(0)?.ifBlank { "media" } ?: "media"
+                            val pct = parts.getOrNull(1)?.toIntOrNull() ?: 60
+                            result(true, LocalFastPathRouter.setStreamVolumePercent(context, st, pct))
+                        }
+                        "open_play_store" -> openPlayStore(v)
+                        "uninstall_app" -> openUninstallApp(v)
+                        "search_installed_apps" -> searchInstalledApps(v)
+                        "open_storage_cleaner" -> openStorageCleaner()
+                        "get_bluetooth_status" -> getBluetoothAudioStatus()
+                        "test_internet_speed" -> testInternetSpeed()
                         "brightness" -> setBrightness(v.toIntOrNull() ?: 50)
                         "volume" -> setVolume(v.toIntOrNull() ?: 60, "media")
                         "volume_up" -> adjustVolumeStep(AudioManager.ADJUST_RAISE)
@@ -232,6 +245,15 @@ class JarvisToolExecutor(
                         JarvisAccessibilityService.instance?.stopAutoScroll()
                         result(true, "Stopped hands-free auto-scroll.")
                     }
+                    "scroll_to_top" -> {
+                        val ok = JarvisAccessibilityService.instance?.scrollExtreme(toTop = true) == true
+                        result(ok, if (ok) "Scrolled to top of page." else "Accessibility Service not enabled")
+                    }
+                    "scroll_to_bottom" -> {
+                        val ok = JarvisAccessibilityService.instance?.scrollExtreme(toTop = false) == true
+                        result(ok, if (ok) "Scrolled to bottom of page." else "Accessibility Service not enabled")
+                    }
+                    "speak_screen_aloud" -> speakCurrentScreenOffline()
                     "click" -> clickUiElement(call.args)
                     "long_press" -> longPressUiElement(call.args)
                     "double_tap" -> {
@@ -283,6 +305,19 @@ class JarvisToolExecutor(
                         val act = call.args.str("text").ifBlank { "media_pause" }
                         LocalFastPathRouter.scheduleDelayedSystemAction(context, delaySec, act)
                         result(true, "Scheduled '$act' after $delaySec seconds.")
+                    }
+                    "add_phone_contact" -> addNewPhoneContact(call.args.str("target"), call.args.str("text"))
+                    "checklist_add" -> {
+                        val listName = call.args.str("target").ifBlank { "Shopping" }
+                        val items = call.args.str("text")
+                        val count = memoryDb.addChecklistItems(listName, items)
+                        result(count > 0, if (count > 0) "Added $count item(s) to $listName list." else "No items provided.")
+                    }
+                    "checklist_read" -> result(true, memoryDb.buildChecklistSummary(call.args.str("target").ifBlank { null }))
+                    "checklist_done" -> result(true, memoryDb.markChecklistItemDone(call.args.str("text").ifBlank { call.args.str("target") }))
+                    "checklist_clear" -> {
+                        val removed = memoryDb.clearCompletedChecklist(call.args.str("target").ifBlank { null })
+                        result(true, "Cleared $removed completed item(s).")
                     }
                     "trigger_sos" -> result(true, SosEngine.triggerSos(context, startAlerts = true))
                     "open_driving_hud" -> {
@@ -1164,6 +1199,132 @@ class JarvisToolExecutor(
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(i)
         return result(true, "Opened WhatsApp chat with $contactName.")
+    }
+
+    // ==================== v5.3.0 SMART MODES, APP MGR, BT, SPEED, TTS & CONTACTS ====================
+    private fun openPlayStore(query: String): JsonObject {
+        val uri = if (query.isBlank()) Uri.parse("market://search?q=apps")
+        else Uri.parse("market://search?q=${URLEncoder.encode(query, "UTF-8")}")
+        return try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened Play Store${if (query.isNotBlank()) " for '$query'" else ""}.")
+        } catch (_: Exception) {
+            val web = Uri.parse("https://play.google.com/store/search?q=${URLEncoder.encode(query, "UTF-8")}")
+            context.startActivity(Intent(Intent.ACTION_VIEW, web).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened Play Store in browser.")
+        }
+    }
+
+    private fun openUninstallApp(appName: String): JsonObject {
+        if (appName.isBlank()) return result(false, "Tell me which app to uninstall.")
+        val pm = context.packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        val q = appName.trim().lowercase()
+        val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(q) }
+            ?: return result(false, "App '$appName' not found.")
+        val pkg = match.activityInfo.packageName
+        if (pkg == context.packageName) return result(false, "Cannot uninstall JARVIS itself.")
+        val i = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(i)
+        return result(true, "Opened uninstall confirmation for ${match.loadLabel(pm)}.")
+    }
+
+    private fun searchInstalledApps(query: String): JsonObject {
+        val pm = context.packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.loadLabel(pm).toString() }
+            .distinct()
+            .sorted()
+        if (query.isBlank()) {
+            return result(true, "You have ${apps.size} launcher apps installed. Sample: ${apps.take(15).joinToString(", ")}.")
+        }
+        val hits = apps.filter { it.lowercase().contains(query.trim().lowercase()) }
+        return if (hits.isEmpty()) result(false, "No installed apps matching '$query'.")
+        else result(true, "Found ${hits.size} app(s): ${hits.take(12).joinToString(", ")}.")
+    }
+
+    private fun openStorageCleaner(): JsonObject {
+        return try {
+            val act = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) android.os.storage.StorageManager.ACTION_MANAGE_STORAGE
+            else Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+            context.startActivity(Intent(act).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened Android Storage Manager / Cleaner.")
+        } catch (_: Exception) {
+            context.startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened Storage Settings.")
+        }
+    }
+
+    private fun getBluetoothAudioStatus(): JsonObject {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val btDevices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter {
+            it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+        return if (btDevices.isEmpty()) {
+            result(true, "No Bluetooth headphones or speakers are currently connected.")
+        } else {
+            val names = btDevices.map { it.productName?.toString()?.ifBlank { "Bluetooth Audio" } ?: "Bluetooth Audio" }.distinct()
+            result(true, "Connected Bluetooth audio device(s): ${names.joinToString(", ")}.")
+        }
+    }
+
+    private fun addNewPhoneContact(name: String, phone: String): JsonObject {
+        val cleanName = name.trim()
+        val cleanPhone = phone.trim()
+        if (cleanName.isBlank() || cleanPhone.isBlank()) {
+            return result(false, "Provide both contact name and phone number.")
+        }
+        memoryDb.addContactAlias(cleanName, cleanName, cleanPhone)
+        val i = Intent(ContactsContract.Intents.Insert.ACTION).apply {
+            type = ContactsContract.RawContacts.CONTENT_TYPE
+            putExtra(ContactsContract.Intents.Insert.NAME, cleanName)
+            putExtra(ContactsContract.Intents.Insert.PHONE, cleanPhone)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(i)
+        return result(true, "Saved '$cleanName' ($cleanPhone) to JARVIS Aliases & opened Android Contacts save card.")
+    }
+
+    private fun testInternetSpeed(): JsonObject {
+        val health = BatteryGuardianMonitor.readSnapshot(context)
+        return try {
+            val tPing0 = System.currentTimeMillis()
+            val pingReq = Request.Builder().url("https://www.google.com/generate_204").head().build()
+            http.newCall(pingReq).execute().use { }
+            val pingMs = (System.currentTimeMillis() - tPing0).coerceAtLeast(1L)
+
+            val tDl0 = System.currentTimeMillis()
+            val dlReq = Request.Builder().url("https://speed.cloudflare.com/__down?bytes=500000").get().build()
+            var totalBytes = 0L
+            http.newCall(dlReq).execute().use { resp ->
+                totalBytes = resp.body?.bytes()?.size?.toLong() ?: 0L
+            }
+            val elapsedSec = ((System.currentTimeMillis() - tDl0).coerceAtLeast(50L)) / 1000.0
+            val mbps = (totalBytes * 8.0) / (elapsedSec * 1_000_000.0)
+            result(true, "Network: ${health.networkLabel} • Ping: ${pingMs} ms • Download speed: ~${"%.1f".format(mbps)} Mbps.")
+        } catch (e: Exception) {
+            result(false, "Network: ${health.networkLabel} • Speed test failed: ${e.message}")
+        }
+    }
+
+    private fun speakCurrentScreenOffline(): JsonObject {
+        val acc = JarvisAccessibilityService.instance
+            ?: return result(false, "Enable Accessibility Service to read screen aloud.")
+        val (ok, txt) = acc.extractAllVisibleText(2200)
+        if (!ok) return result(false, txt)
+        val body = txt.substringAfter("\n").trim()
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            var engine: android.speech.tts.TextToSpeech? = null
+            engine = android.speech.tts.TextToSpeech(context.applicationContext) { st ->
+                if (st == android.speech.tts.TextToSpeech.SUCCESS) {
+                    engine?.language = java.util.Locale.getDefault()
+                    engine?.speak(body.take(1500), android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "screen_read")
+                }
+            }
+        }
+        return result(true, "Reading current screen aloud offline (${body.length} chars).")
     }
 
     private fun result(success: Boolean, message: String): JsonObject = JsonObject().apply {

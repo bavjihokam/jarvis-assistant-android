@@ -180,6 +180,65 @@ class LocalFastPathRouter(
         }
         tryOfflineMath(q)?.let { return it }
 
+        // 0d4. v5.3.0 Smart Phone Modes, 4-Stream Volume, Audio-Book Screen Reader, Fast Scroll & Checklist
+        if (Regex("\\b(cinema mode|movie mode)\\b").containsMatchIn(q)) return applySmartMode(context, "cinema")
+        if (Regex("\\b(outdoor mode|sunlight mode|bright mode)\\b").containsMatchIn(q)) return applySmartMode(context, "outdoor")
+        if (Regex("\\b(meeting mode|office mode)\\b").containsMatchIn(q)) return applySmartMode(context, "meeting")
+        if (Regex("\\b(gaming mode|gaming boost|game boost)\\b").containsMatchIn(q)) return applySmartMode(context, "gaming")
+        if (Regex("\\b(ultra battery|battery save mode|power save mode)\\b").containsMatchIn(q)) return applySmartMode(context, "ultra_battery")
+
+        if (Regex("\\b(all sounds? mute|sab mute|mute everything|sabhi sound band)\\b").containsMatchIn(q)) {
+            return setStreamVolumePercent(context, "all_mute", 0)
+        }
+        if (Regex("\\b(alarm volume)\\b").containsMatchIn(q)) {
+            val pct = Regex("(\\d{1,3})").find(q)?.groupValues?.get(1)?.toIntOrNull()
+                ?: if (q.contains("full") || q.contains("max")) 100 else if (q.contains("low") || q.contains("kam")) 25 else 75
+            return setStreamVolumePercent(context, "alarm", pct)
+        }
+        if (Regex("\\b(ringtone volume|ring volume)\\b").containsMatchIn(q)) {
+            val pct = Regex("(\\d{1,3})").find(q)?.groupValues?.get(1)?.toIntOrNull()
+                ?: if (q.contains("full") || q.contains("max")) 100 else if (q.contains("low") || q.contains("kam")) 25 else 70
+            return setStreamVolumePercent(context, "ring", pct)
+        }
+        if (Regex("\\b(call volume)\\b").containsMatchIn(q)) {
+            val pct = Regex("(\\d{1,3})").find(q)?.groupValues?.get(1)?.toIntOrNull()
+                ?: if (q.contains("full") || q.contains("max")) 100 else if (q.contains("low") || q.contains("kam")) 35 else 80
+            return setStreamVolumePercent(context, "call", pct)
+        }
+
+        if (Regex("\\b(read screen aloud|screen padh ke sunao|article padho|page padh kar sunao)\\b").containsMatchIn(q)) {
+            val acc = JarvisAccessibilityService.instance
+                ?: return "Enable Accessibility Service to read screen aloud."
+            val (ok, txt) = acc.extractAllVisibleText(1800)
+            return if (ok) txt.substringAfter("\n") else txt
+        }
+        if (Regex("\\b(scroll to top|top par jao|upar top tak)\\b").containsMatchIn(q)) {
+            val ok = JarvisAccessibilityService.instance?.scrollExtreme(toTop = true) == true
+            return if (ok) "Scrolled to the top." else "Enable Accessibility Service to scroll."
+        }
+        if (Regex("\\b(scroll to bottom|bilkul neeche jao|bottom par jao)\\b").containsMatchIn(q)) {
+            val ok = JarvisAccessibilityService.instance?.scrollExtreme(toTop = false) == true
+            return if (ok) "Scrolled to the bottom." else "Enable Accessibility Service to scroll."
+        }
+
+        // Voice Shopping & To-Do Checklist (0.1s offline)
+        val addListHi = Regex("(shopping|to-?do|grocery)\\s*list\\s*(?:me|mein)\\s+(.+?)\\s*(?:add|jod|daal)").find(q)
+        val addListEn = Regex("add\\s+(.+?)\\s+to\\s+(?:my\\s+)?(shopping|to-?do|grocery)\\s*list").find(q)
+        if (addListHi != null || addListEn != null) {
+            val listName = (addListHi?.groupValues?.get(1) ?: addListEn?.groupValues?.get(2) ?: "Shopping").replaceFirstChar { it.uppercase() }
+            val itemsRaw = addListHi?.groupValues?.get(2) ?: addListEn?.groupValues?.get(1) ?: ""
+            val n = JarvisApp.instance.memoryDb.addChecklistItems(listName, itemsRaw)
+            return if (n > 0) "Added $n item(s) to $listName list." else "Could not parse items to add."
+        }
+        if (Regex("\\b(shopping list|to-?do list|meri list|read checklist)\\b").containsMatchIn(q)) {
+            val target = when {
+                q.contains("shopping") -> "Shopping"
+                q.contains("todo") || q.contains("to-do") -> "To-Do"
+                else -> null
+            }
+            return JarvisApp.instance.memoryDb.buildChecklistSummary(target)
+        }
+
         // 0e. Direct voice reply to last incoming notification
         val replyMatch = Regex("^(?:jarvis\\s+)?reply\\s+(?:saying\\s+|that\\s+)?(.+)$").find(q)
         if (replyMatch != null && JarvisNotificationListenerService.lastIncoming != null) {
@@ -413,6 +472,83 @@ class LocalFastPathRouter(
 
     companion object {
         private val delayedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun setStreamVolumePercent(context: Context, stream: String, percent: Int): String {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val pct = percent.coerceIn(0, 100)
+            if (stream.lowercase() == "all_mute") {
+                listOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING, AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_ALARM).forEach { st ->
+                    try { am.setStreamVolume(st, 0, 0) } catch (_: Exception) {}
+                }
+                return "Muted Media, Ring, Notification, and Alarm volumes."
+            }
+            val code = when (stream.lowercase()) {
+                "alarm" -> AudioManager.STREAM_ALARM
+                "ring", "ringtone" -> AudioManager.STREAM_RING
+                "call", "voice" -> AudioManager.STREAM_VOICE_CALL
+                "notification", "notif" -> AudioManager.STREAM_NOTIFICATION
+                else -> AudioManager.STREAM_MUSIC
+            }
+            val max = am.getStreamMaxVolume(code)
+            am.setStreamVolume(code, (pct * max) / 100, AudioManager.FLAG_SHOW_UI)
+            return "${stream.replaceFirstChar { it.uppercase() }} volume set to $pct%."
+        }
+
+        fun applySmartMode(context: Context, mode: String): String {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            val canWrite = Settings.System.canWrite(context)
+            fun setBright(pct: Int) {
+                if (canWrite) {
+                    Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, 0)
+                    Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, (pct * 255) / 100)
+                }
+            }
+            fun setDndSafe(on: Boolean) {
+                if (nm.isNotificationPolicyAccessGranted) {
+                    nm.setInterruptionFilter(
+                        if (on) android.app.NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                        else android.app.NotificationManager.INTERRUPTION_FILTER_ALL
+                    )
+                }
+            }
+            return when (mode.lowercase()) {
+                "cinema" -> {
+                    setDndSafe(true)
+                    setBright(25)
+                    if (canWrite) Settings.System.putInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 1)
+                    JarvisNotificationListenerService.clearAllNotifications()
+                    "Cinema Mode activated: DND ON, brightness 25%, auto-rotate ON, notifications cleared."
+                }
+                "outdoor", "sunlight" -> {
+                    setDndSafe(false)
+                    setBright(100)
+                    setStreamVolumePercent(context, "media", 85)
+                    try { am.ringerMode = AudioManager.RINGER_MODE_NORMAL } catch (_: Exception) {}
+                    "Outdoor Sunlight Mode activated: Brightness 100%, volume 85%, normal ring."
+                }
+                "meeting" -> {
+                    setDndSafe(true)
+                    try { am.ringerMode = AudioManager.RINGER_MODE_VIBRATE } catch (_: Exception) {}
+                    setStreamVolumePercent(context, "media", 0)
+                    "Meeting Mode activated: Vibrate ON, DND ON, media muted."
+                }
+                "gaming" -> {
+                    setDndSafe(true)
+                    setBright(80)
+                    JarvisAccessibilityService.instance?.clearRecentsApps()
+                    "Gaming Boost Mode activated: Background apps cleared, DND ON, brightness 80%."
+                }
+                "ultra_battery" -> {
+                    setBright(15)
+                    if (canWrite) Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, 15_000)
+                    JarvisAccessibilityService.instance?.clearRecentsApps()
+                    JarvisAccessibilityService.instance?.toggleQuickSettingTile("battery_saver")
+                    "Ultra Battery Save Mode activated: Brightness 15%, timeout 15s, background apps cleared, battery saver toggled."
+                }
+                else -> "Unknown mode '$mode'. Available: cinema, outdoor, meeting, gaming, ultra_battery."
+            }
+        }
 
         fun scheduleDelayedSystemAction(context: Context, delaySeconds: Long, action: String) {
             val appCtx = context.applicationContext
