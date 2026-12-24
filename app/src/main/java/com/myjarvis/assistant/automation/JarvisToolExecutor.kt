@@ -1,18 +1,29 @@
 package com.myjarvis.assistant.automation
 
 import android.Manifest
+import android.app.DownloadManager
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.CallLog
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
+import android.provider.Telephony
+import android.telecom.TelecomManager
+import android.telephony.SmsManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.google.gson.JsonObject
@@ -85,6 +96,206 @@ class JarvisToolExecutor(
                 "add_reminder" -> addReminderTool(call.args.str("title"), call.args.int("in_minutes", 10))
                 "log_expense" -> logExpenseTool(call.args.str("amount").toDoubleOrNull() ?: 0.0, call.args.str("category").ifBlank { "General" }, call.args.str("note"))
                 "get_expenses_summary" -> result(true, "Today: ₹${"%.0f".format(memoryDb.getTodayExpenseTotal())} • Total logged: ₹${"%.0f".format(memoryDb.getExpenses().sumOf { it.amount })}")
+                "get_daily_briefing" -> result(true, DailyBriefingEngine.generate(context).spokenScript)
+                "get_screen_time" -> result(true, com.myjarvis.assistant.ui.usage.ScreenTimeHelper.buildVoiceSummary(context, call.args.str("app_name").ifBlank { null }))
+                "log_habit" -> {
+                    val today = com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()
+                    val (ok, msg) = memoryDb.logHabitByName(call.args.str("habit_name"), today, call.args.int("count", 1))
+                    result(ok, msg)
+                }
+                "get_habits_status" -> result(true, memoryDb.getTodayHabitsSummary(com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()))
+                "trigger_emergency_sos" -> result(true, SosEngine.triggerSos(context, startAlerts = true))
+                "get_device_health" -> result(true, BatteryGuardianMonitor.buildVoiceHealthSummary(context))
+                "open_driving_hud" -> {
+                    context.startActivity(
+                        Intent(context, com.myjarvis.assistant.ui.driving.DrivingHudActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    result(true, "Opened JARVIS Driving Hands-Free HUD.")
+                }
+                // Ultra-fast grouped v5.0.4 routers (15 tools → all 47 capabilities!)
+                "web_search" -> when (call.args.str("mode").lowercase()) {
+                    "url" -> openWebsite(call.args.str("query"))
+                    "chrome" -> searchInChrome(call.args.str("query"))
+                    else -> webResearch(call.args.str("query"))
+                }
+                "play_media" -> when (val act = call.args.str("action").lowercase()) {
+                    "youtube_play" -> searchAndPlayYouTube(call.args.str("query"))
+                    "youtube_search" -> searchYouTubeOnly(call.args.str("query"))
+                    "spotify" -> playSpotify(call.args.str("query"))
+                    "skip_ad", "like", "subscribe", "open_channel", "fullscreen" -> youtubeAccessibilityAction(act)
+                    else -> controlMedia(act)
+                }
+                "whatsapp_action" -> when (call.args.str("action").lowercase()) {
+                    "voice_call" -> whatsAppCall(call.args.str("contact_name"), "voice")
+                    "video_call" -> whatsAppCall(call.args.str("contact_name"), "video")
+                    "delete_last" -> deleteWhatsAppMessage()
+                    "open_chat" -> openWhatsAppChat(call.args.str("contact_name"))
+                    else -> sendWhatsAppMessage(call.args.str("contact_name"), call.args.str("message"))
+                }
+                "camera_action" -> handleCameraAction(call.args.str("action"))
+                "device_control" -> {
+                    val v = call.args.str("value")
+                    when (call.args.str("action").lowercase()) {
+                        "flashlight_on" -> setFlashlight(true)
+                        "flashlight_off" -> setFlashlight(false)
+                        "torch_blink_on" -> toggleTorchBlink(true)
+                        "torch_blink_off" -> toggleTorchBlink(false)
+                        "ring_finder" -> playPhoneFinderRing()
+                        "keep_screen_on" -> setKeepScreenAwake(true)
+                        "keep_screen_off" -> setKeepScreenAwake(false)
+                        "answer_call" -> handlePhoneCallControl(answer = true)
+                        "end_call" -> handlePhoneCallControl(answer = false)
+                        "speaker_on" -> setSpeakerphone(true)
+                        "speaker_off" -> setSpeakerphone(false)
+                        "read_call_log" -> readRecentCallLog()
+                        "read_recent_sms" -> readRecentSms(onlyOtp = false)
+                        "read_last_otp" -> readRecentSms(onlyOtp = true)
+                        "alarm_dismiss" -> handleAlarmControl(dismiss = true)
+                        "alarm_snooze" -> handleAlarmControl(dismiss = false)
+                        "open_app_info" -> openAppInfoPage(v)
+                        "open_downloads" -> openDownloadsFolder()
+                        "share_last_photo" -> shareLatestPhoto()
+                        "calculate" -> result(true, LocalFastPathRouter.tryOfflineMath(v.lowercase()) ?: "Could not compute '$v'")
+                        "brightness" -> setBrightness(v.toIntOrNull() ?: 50)
+                        "volume" -> setVolume(v.toIntOrNull() ?: 60, "media")
+                        "volume_up" -> adjustVolumeStep(AudioManager.ADJUST_RAISE)
+                        "volume_down" -> adjustVolumeStep(AudioManager.ADJUST_LOWER)
+                        "mute" -> setVolume(0, "media")
+                        "ring_silent" -> setRingerMode(AudioManager.RINGER_MODE_SILENT)
+                        "ring_vibrate" -> setRingerMode(AudioManager.RINGER_MODE_VIBRATE)
+                        "ring_normal" -> setRingerMode(AudioManager.RINGER_MODE_NORMAL)
+                        "dnd_on" -> setDnd(true)
+                        "dnd_off" -> setDnd(false)
+                        "wifi" -> openWifiPanel()
+                        "bluetooth" -> openBluetoothSettings()
+                        "toggle_wifi" -> toggleQuickTile("wifi")
+                        "toggle_bluetooth" -> toggleQuickTile("bluetooth")
+                        "toggle_mobile_data" -> toggleQuickTile("mobile_data")
+                        "toggle_hotspot" -> toggleQuickTile("hotspot")
+                        "toggle_airplane" -> toggleQuickTile("airplane")
+                        "toggle_location" -> toggleQuickTile("location")
+                        "toggle_dark_mode" -> toggleQuickTile("dark_mode")
+                        "toggle_battery_saver" -> toggleQuickTile("battery_saver")
+                        "toggle_eye_comfort" -> toggleQuickTile("eye_comfort")
+                        "toggle_screen_record" -> toggleQuickTile("screen_record")
+                        "toggle_nfc" -> toggleQuickTile("nfc")
+                        "toggle_auto_rotate" -> toggleQuickTile("auto_rotate")
+                        "auto_rotate_on" -> setAutoRotate(true)
+                        "auto_rotate_off" -> setAutoRotate(false)
+                        "screen_timeout" -> setScreenTimeout(v.toIntOrNull() ?: 60)
+                        "screenshot" -> takeScreenshot()
+                        "lock_screen" -> lockPhoneScreen()
+                        "clear_recents" -> clearBackgroundApps()
+                        "split_screen" -> pressKey("split_screen")
+                        "power_menu" -> pressKey("power_dialog")
+                        "clear_notifications" -> {
+                            val (ok, msg) = JarvisNotificationListenerService.clearAllNotifications()
+                            result(ok, msg)
+                        }
+                        "clear_app_notifications" -> {
+                            val (ok, msg) = JarvisNotificationListenerService.clearNotificationsForApp(v)
+                            result(ok, msg)
+                        }
+                        "read_notifications" -> result(true, JarvisNotificationListenerService.getActiveNotificationsSummary())
+                        "open_settings" -> openSettingsPage(v)
+                        "copy_clipboard" -> copyClipboard(v)
+                        "read_clipboard" -> readClipboard()
+                        "battery" -> result(true, LocalFastPathRouter.getBatterySummary(context))
+                        "storage" -> result(true, LocalFastPathRouter.getStorageSummary())
+                        "health" -> result(true, BatteryGuardianMonitor.buildVoiceHealthSummary(context))
+                        "screen_time" -> result(true, com.myjarvis.assistant.ui.usage.ScreenTimeHelper.buildVoiceSummary(context, v.ifBlank { null }))
+                        else -> result(false, "Unknown device_control action: ${call.args.str("action")}")
+                    }
+                }
+                "alarm_timer_reminder" -> when (call.args.str("type").lowercase()) {
+                    "alarm" -> setAlarm(call.args.int("hour", 7), call.args.int("minute", 0), call.args.str("title").ifBlank { "JARVIS Alarm" })
+                    "timer" -> setTimer(call.args.int("duration_seconds", 60), call.args.str("title").ifBlank { "JARVIS Timer" })
+                    else -> addReminderTool(call.args.str("title").ifBlank { "JARVIS Reminder" }, (call.args.int("duration_seconds", 600) / 60).coerceAtLeast(1))
+                }
+                "screen_automation" -> when (val act = call.args.str("action").lowercase()) {
+                    "inspect" -> inspectScreen()
+                    "read_screen_text" -> {
+                        val acc = JarvisAccessibilityService.instance
+                            ?: return@withContext result(false, "Accessibility Service is not enabled")
+                        val (ok, txt) = acc.extractAllVisibleText()
+                        result(ok, txt)
+                    }
+                    "auto_scroll_start" -> {
+                        val acc = JarvisAccessibilityService.instance
+                            ?: return@withContext result(false, "Accessibility Service is not enabled")
+                        val sec = call.args.int("element_id", 12).takeIf { it >= 4 } ?: 12
+                        val dir = call.args.str("direction").ifBlank { "down" }
+                        result(true, acc.startAutoScroll(sec, dir))
+                    }
+                    "auto_scroll_stop" -> {
+                        JarvisAccessibilityService.instance?.stopAutoScroll()
+                        result(true, "Stopped hands-free auto-scroll.")
+                    }
+                    "click" -> clickUiElement(call.args)
+                    "long_press" -> longPressUiElement(call.args)
+                    "double_tap" -> {
+                        val acc = JarvisAccessibilityService.instance
+                            ?: return@withContext result(false, "Accessibility Service is not enabled")
+                        val ok = acc.doubleTapCoordinates(call.args.int("x", 500), call.args.int("y", 500))
+                        result(ok, if (ok) "Double-tapped screen" else "Double-tap failed")
+                    }
+                    "type" -> typeText(call.args)
+                    "scroll" -> scrollScreen(call.args.str("direction").ifBlank { "down" })
+                    "swipe" -> {
+                        val acc = JarvisAccessibilityService.instance
+                            ?: return@withContext result(false, "Accessibility Service is not enabled")
+                        val ok = acc.swipeNormalized(
+                            call.args.int("x1", 500), call.args.int("y1", 700),
+                            call.args.int("x2", 500), call.args.int("y2", 300)
+                        )
+                        result(ok, if (ok) "Swiped screen" else "Swipe failed")
+                    }
+                    "toggle_tile" -> toggleQuickTile(call.args.str("target_name"))
+                    "clear_recents" -> clearBackgroundApps()
+                    "back", "home", "recents", "notifications", "quick_settings", "dismiss_shade", "lock_screen", "split_screen", "power_dialog" -> pressKey(act)
+                    else -> result(false, "Unknown screen_automation action: $act")
+                }
+                "memory_action" -> when (call.args.str("action").lowercase()) {
+                    "get" -> getMemories()
+                    "forget" -> forgetMemory(call.args.str("content"))
+                    else -> saveMemory(call.args.str("category").ifBlank { "fact" }, call.args.str("content"))
+                }
+                "expense_action" -> when (call.args.str("action").lowercase()) {
+                    "summary" -> result(true, "Today: ₹${"%.0f".format(memoryDb.getTodayExpenseTotal())} • Total logged: ₹${"%.0f".format(memoryDb.getExpenses().sumOf { it.amount })}")
+                    else -> logExpenseTool(call.args.str("amount").toDoubleOrNull() ?: 0.0, call.args.str("category").ifBlank { "General" }, call.args.str("note"))
+                }
+                "habit_action" -> when (call.args.str("action").lowercase()) {
+                    "status" -> result(true, memoryDb.getTodayHabitsSummary(com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()))
+                    else -> {
+                        val today = com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()
+                        val (ok, msg) = memoryDb.logHabitByName(call.args.str("habit_name"), today, call.args.int("count", 1))
+                        result(ok, msg)
+                    }
+                }
+                "personal_os_action" -> when (call.args.str("action").lowercase()) {
+                    "reply_notification" -> replyLastNotification(call.args.str("text"))
+                    "send_sms" -> sendSmsMessage(call.args.str("target"), call.args.str("text"))
+                    "navigate_maps" -> navigateMaps(call.args.str("target").ifBlank { call.args.str("text") })
+                    "add_calendar_event" -> addCalendarEvent(call.args.str("text").ifBlank { "JARVIS Event" })
+                    "schedule_delayed_action" -> {
+                        val delaySec = call.args.str("target").toLongOrNull() ?: 300L
+                        val act = call.args.str("text").ifBlank { "media_pause" }
+                        LocalFastPathRouter.scheduleDelayedSystemAction(context, delaySec, act)
+                        result(true, "Scheduled '$act' after $delaySec seconds.")
+                    }
+                    "trigger_sos" -> result(true, SosEngine.triggerSos(context, startAlerts = true))
+                    "open_driving_hud" -> {
+                        context.startActivity(
+                            Intent(context, com.myjarvis.assistant.ui.driving.DrivingHudActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result(true, "Opened JARVIS Driving Hands-Free HUD.")
+                    }
+                    "go_to_background" -> goToBackground()
+                    "complete_task" -> completeTask(call.args.str("text").ifBlank { "Task completed" })
+                    else -> result(false, "Unknown personal_os_action: ${call.args.str("action")}")
+                }
                 else -> result(false, "Unknown tool: ${call.name}")
             }
         } catch (e: Exception) {
@@ -295,6 +506,9 @@ class JarvisToolExecutor(
         if (nameOrNumber.replace(Regex("[\\s+\\-()]"), "").all { it.isDigit() } && nameOrNumber.length >= 6) {
             return nameOrNumber
         }
+        // Check custom Contact Aliases FIRST (e.g. Mummy, Papa, Bhai, Boss)
+        memoryDb.findAliasPhone(nameOrNumber)?.let { return it }
+
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) !=
             PackageManager.PERMISSION_GRANTED
         ) return null
@@ -523,6 +737,435 @@ class JarvisToolExecutor(
         return result(true, "Logged ₹${"%.0f".format(amount)} ($category: $note). Today total: ₹${"%.0f".format(memoryDb.getTodayExpenseTotal())}")
     }
 
+    // ==================== DEEP FULL PHONE CONTROL (v5.1.0) ====================
+    private fun handleCameraAction(rawAction: String): JsonObject {
+        val act = rawAction.lowercase()
+        val isFront = act.contains("selfie") || act.contains("front")
+        val isVideo = act.contains("video")
+        val autoSnap = act == "take_selfie" || act == "take_photo" || act == "record_video"
+
+        val intentAction = if (isVideo) MediaStore.INTENT_ACTION_VIDEO_CAMERA else MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+        val intent = Intent(intentAction).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (isFront) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+                putExtra("com.google.assistant.extra.USE_FRONT_CAMERA", true)
+            } else {
+                putExtra("android.intent.extras.CAMERA_FACING", 0)
+                putExtra("android.intent.extras.LENS_FACING_BACK", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", false)
+            }
+        }
+        return try {
+            context.startActivity(intent)
+            if (autoSnap) {
+                val acc = JarvisAccessibilityService.instance
+                if (acc != null) {
+                    val (ok, msg) = acc.triggerCameraCapture(wantFront = isFront, isVideo = isVideo)
+                    result(ok, msg)
+                } else {
+                    result(true, "Opened ${if (isFront) "Front" else "Rear"} Camera! Enable Accessibility Service for hands-free auto-shutter click.")
+                }
+            } else {
+                result(true, "Opened ${if (isFront) "Front" else "Rear"} Camera.")
+            }
+        } catch (e: Exception) {
+            result(false, "Failed to open camera: ${e.message}")
+        }
+    }
+
+    private fun adjustVolumeStep(direction: Int): JsonObject {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        return result(true, if (direction == AudioManager.ADJUST_RAISE) "Volume increased." else "Volume decreased.")
+    }
+
+    private fun setRingerMode(mode: Int): JsonObject {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.ringerMode = mode
+            val label = when (mode) {
+                AudioManager.RINGER_MODE_SILENT -> "Silent"
+                AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+                else -> "Normal Ring"
+            }
+            result(true, "Phone ringer mode set to $label.")
+        } catch (e: Exception) {
+            result(false, "Grant Do Not Disturb permission to switch silent mode: ${e.message}")
+        }
+    }
+
+    private fun setAutoRotate(enabled: Boolean): JsonObject {
+        if (Settings.System.canWrite(context)) {
+            Settings.System.putInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, if (enabled) 1 else 0)
+            return result(true, if (enabled) "Auto-rotate turned ON." else "Auto-rotate turned OFF.")
+        }
+        return toggleQuickTile("auto_rotate")
+    }
+
+    private fun setScreenTimeout(seconds: Int): JsonObject {
+        if (!Settings.System.canWrite(context)) {
+            return result(false, "Grant Modify System Settings permission to change screen timeout.")
+        }
+        val ms = seconds.coerceIn(15, 1800) * 1000
+        Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, ms)
+        return result(true, "Screen timeout set to ${seconds.coerceIn(15, 1800)} seconds.")
+    }
+
+    private fun lockPhoneScreen(): JsonObject {
+        val ok = JarvisAccessibilityService.instance?.lockScreenAction() == true
+        return result(ok, if (ok) "Locked phone screen." else "Enable Accessibility Service to lock the screen.")
+    }
+
+    private fun clearBackgroundApps(): JsonObject {
+        val acc = JarvisAccessibilityService.instance
+            ?: return result(false, "Enable Accessibility Service to close background apps.")
+        val (ok, msg) = acc.clearRecentsApps()
+        return result(ok, msg)
+    }
+
+    private fun toggleQuickTile(tileKey: String): JsonObject {
+        val acc = JarvisAccessibilityService.instance
+            ?: return result(false, "Enable Accessibility Service to toggle '$tileKey' from Quick Settings.")
+        val (ok, msg) = acc.toggleQuickSettingTile(tileKey)
+        return result(ok, msg)
+    }
+
+    private fun longPressUiElement(args: JsonObject): JsonObject {
+        val acc = JarvisAccessibilityService.instance
+            ?: return result(false, "Accessibility Service is not enabled")
+        val (ok, msg) = acc.longPressElement(
+            elementId = args.optInt("element_id"),
+            targetName = args.str("target_name").ifBlank { null },
+            xNorm = args.optInt("x"),
+            yNorm = args.optInt("y")
+        )
+        return result(ok, msg)
+    }
+
+    private fun openSettingsPage(page: String): JsonObject {
+        val action = when (page.lowercase()) {
+            "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display", "brightness" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound", "volume" -> Settings.ACTION_SOUND_SETTINGS
+            "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+            "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+            "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+            "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            "security" -> Settings.ACTION_SECURITY_SETTINGS
+            "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            "developer" -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
+            "hotspot", "tethering" -> Settings.ACTION_WIRELESS_SETTINGS
+            "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "date", "time" -> Settings.ACTION_DATE_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return try {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened ${page.ifBlank { "Device" }} Settings.")
+        } catch (e: Exception) {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened Device Settings.")
+        }
+    }
+
+    private fun copyClipboard(text: String): JsonObject {
+        if (text.isBlank()) return result(false, "Nothing to copy.")
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("JARVIS", text))
+        memoryDb.addClipboardText(text)
+        return result(true, "Copied to clipboard.")
+    }
+
+    private fun readClipboard(): JsonObject {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val txt = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+        return if (txt.isNotBlank()) result(true, "Clipboard contains: $txt")
+        else result(false, "Clipboard is empty or restricted in background.")
+    }
+
+    private fun sendSmsMessage(contactQuery: String, message: String): JsonObject {
+        if (contactQuery.isBlank() || message.isBlank()) return result(false, "Contact and SMS message are required.")
+        val phone = lookupContactPhone(contactQuery) ?: contactQuery.filter { it.isDigit() || it == '+' }
+        if (phone.length < 7) return result(false, "No phone number found for '$contactQuery'.")
+        val hasSms = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        if (hasSms) {
+            return try {
+                val smsMgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    SmsManager.getDefault()
+                }
+                val parts = smsMgr.divideMessage(message)
+                smsMgr.sendMultipartTextMessage(phone, null, parts, null, null)
+                result(true, "Sent SMS to $contactQuery ($phone): \"$message\"")
+            } catch (e: Exception) {
+                result(false, "SMS failed: ${e.message}")
+            }
+        }
+        val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$phone")).apply {
+            putExtra("sms_body", message)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(i)
+        return result(true, "Opened SMS app for $contactQuery with pre-filled message.")
+    }
+
+    private fun navigateMaps(destination: String): JsonObject {
+        if (destination.isBlank()) return result(false, "Destination is required.")
+        val enc = URLEncoder.encode(destination, "UTF-8")
+        return try {
+            val i = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$enc")).apply {
+                setPackage("com.google.android.apps.maps")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(i)
+            result(true, "Started Google Maps navigation to $destination.")
+        } catch (_: Exception) {
+            val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$enc"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(web)
+            result(true, "Opened Maps directions to $destination.")
+        }
+    }
+
+    private fun addCalendarEvent(title: String): JsonObject {
+        val now = System.currentTimeMillis() + 3600_000L
+        val i = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, title)
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, now)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, now + 3600_000L)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(i)
+        return result(true, "Opened Calendar to create event '$title'.")
+    }
+
+    // ==================== v5.2.0 POWER CONTROLS (NO PAYMENT APPS) ====================
+    private fun handlePhoneCallControl(answer: Boolean): JsonObject {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                if (answer) {
+                    @Suppress("DEPRECATION")
+                    tm.acceptRingingCall()
+                    return result(true, "Answered incoming call.")
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    @Suppress("DEPRECATION")
+                    val ended = tm.endCall()
+                    if (ended) return result(true, "Ended/rejected call.")
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val accOk = JarvisAccessibilityService.instance?.tryAnswerOrEndCall(answer) == true
+        return result(
+            accOk,
+            if (accOk) (if (answer) "Answered call via screen button." else "Ended call via screen button.")
+            else "Grant Phone / Answer Calls permission or enable Accessibility to control calls."
+        )
+    }
+
+    private fun setSpeakerphone(on: Boolean): JsonObject {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = on
+            result(true, if (on) "Speakerphone turned ON." else "Speakerphone turned OFF.")
+        } catch (e: Exception) {
+            result(false, "Speakerphone toggle failed: ${e.message}")
+        }
+    }
+
+    private fun readRecentCallLog(): JsonObject {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+            return result(false, "Call Log permission not granted yet. Enable Phone/Call Log permission in Android App Settings.")
+        }
+        val lines = mutableListOf<String>()
+        try {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.CACHED_NAME, CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE),
+                null, null, "${CallLog.Calls.DATE} DESC"
+            )?.use { c ->
+                val fmt = java.text.SimpleDateFormat("hh:mm a", java.util.Locale.getDefault())
+                while (c.moveToNext() && lines.size < 5) {
+                    val name = c.getString(0)?.takeIf { it.isNotBlank() } ?: c.getString(1) ?: "Unknown"
+                    val type = when (c.getInt(2)) {
+                        CallLog.Calls.MISSED_TYPE -> "Missed"
+                        CallLog.Calls.INCOMING_TYPE -> "Incoming"
+                        CallLog.Calls.OUTGOING_TYPE -> "Outgoing"
+                        CallLog.Calls.REJECTED_TYPE -> "Rejected"
+                        else -> "Call"
+                    }
+                    val timeStr = fmt.format(java.util.Date(c.getLong(3)))
+                    lines.add("$type from $name at $timeStr")
+                }
+            }
+        } catch (e: Exception) {
+            return result(false, "Failed reading call log: ${e.message}")
+        }
+        return if (lines.isEmpty()) result(true, "No recent calls found.")
+        else result(true, "Recent calls:\n" + lines.joinToString("\n• ", prefix = "• "))
+    }
+
+    private fun readRecentSms(onlyOtp: Boolean): JsonObject {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            val cachedOtp = JarvisRuntimeState.lastDetectedOtp.value
+            if (onlyOtp && !cachedOtp.isNullOrBlank()) {
+                copyClipboard(cachedOtp)
+                return result(true, "Latest detected OTP is $cachedOtp (copied to clipboard).")
+            }
+            return result(false, "SMS permission not granted. Showing active notifications instead: ${JarvisNotificationListenerService.getActiveNotificationsSummary(4)}")
+        }
+        val otpRegex = Regex("""(?i)\b(?:OTP|code|verification|passcode|pin|password)[^\d]{0,16}(\d{4,8})\b|\b(\d{6})\b""")
+        val lines = mutableListOf<String>()
+        try {
+            context.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY),
+                null, null, "${Telephony.Sms.DATE} DESC"
+            )?.use { c ->
+                while (c.moveToNext() && lines.size < 5) {
+                    val sender = c.getString(0).orEmpty()
+                    val body = c.getString(1).orEmpty().trim()
+                    if (onlyOtp) {
+                        val m = otpRegex.find(body)
+                        val code = m?.groupValues?.getOrNull(1)?.ifBlank { null }
+                            ?: m?.groupValues?.getOrNull(2)?.ifBlank { null }
+                        if (!code.isNullOrBlank()) {
+                            copyClipboard(code)
+                            return result(true, "Your latest OTP from $sender is $code (copied to clipboard).")
+                        }
+                    } else {
+                        lines.add("$sender: ${body.take(100)}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            return result(false, "Failed reading SMS: ${e.message}")
+        }
+        if (onlyOtp) return result(false, "No recent OTP found in SMS inbox.")
+        return if (lines.isEmpty()) result(true, "No recent SMS messages found.")
+        else result(true, "Recent SMS:\n" + lines.joinToString("\n• ", prefix = "• "))
+    }
+
+    private fun handleAlarmControl(dismiss: Boolean): JsonObject {
+        val action = if (dismiss) AlarmClock.ACTION_DISMISS_ALARM else AlarmClock.ACTION_SNOOZE_ALARM
+        return try {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, if (dismiss) "Dismissed active alarm." else "Snoozed active alarm.")
+        } catch (e: Exception) {
+            result(false, "Could not ${if (dismiss) "dismiss" else "snooze"} alarm: ${e.message}")
+        }
+    }
+
+    private fun setKeepScreenAwake(enable: Boolean): JsonObject {
+        return try {
+            if (enable) {
+                keepAwakeLock?.let { if (it.isHeld) it.release() }
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                @Suppress("DEPRECATION")
+                val wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE, "JARVIS::KeepScreenOn")
+                wl.acquire(30 * 60 * 1000L)
+                keepAwakeLock = wl
+                result(true, "Screen will stay awake for up to 30 minutes.")
+            } else {
+                keepAwakeLock?.let { if (it.isHeld) it.release() }
+                keepAwakeLock = null
+                result(true, "Keep-screen-on turned OFF.")
+            }
+        } catch (e: Exception) {
+            result(false, "Keep screen awake failed: ${e.message}")
+        }
+    }
+
+    private fun toggleTorchBlink(enable: Boolean): JsonObject {
+        return if (enable) {
+            SosEngine.startAlarmAndStrobe(context, siren = false, strobe = true)
+            result(true, "Flashlight blink mode turned ON. Say 'torch blink off' to stop.")
+        } else {
+            SosEngine.stopSos(context)
+            result(true, "Flashlight blink stopped.")
+        }
+    }
+
+    private fun playPhoneFinderRing(): JsonObject {
+        return try {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val r = RingtoneManager.getRingtone(context, uri)
+            r?.play()
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                try { r?.stop() } catch (_: Exception) {}
+            }, 5000L)
+            result(true, "Playing phone finder ringtone for 5 seconds!")
+        } catch (e: Exception) {
+            result(false, "Finder ring failed: ${e.message}")
+        }
+    }
+
+    private fun openAppInfoPage(appName: String): JsonObject {
+        val pm = context.packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        val q = appName.trim().lowercase()
+        val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(q) }
+            ?: return result(false, "App '$appName' not found.")
+        val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${match.activityInfo.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(i)
+        return result(true, "Opened App Info & Storage/Cache page for ${match.loadLabel(pm)}.")
+    }
+
+    private fun openDownloadsFolder(): JsonObject {
+        return try {
+            context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result(true, "Opened Downloads folder.")
+        } catch (e: Exception) {
+            result(false, "Could not open Downloads: ${e.message}")
+        }
+    }
+
+    private fun shareLatestPhoto(): JsonObject {
+        try {
+            val proj = arrayOf(MediaStore.Images.Media._ID)
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                proj, null, null, "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(0)
+                    val uri = Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString())
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(Intent.createChooser(share, "Share Latest Photo").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    return result(true, "Opened Share sheet with your latest photo/screenshot.")
+                }
+            }
+        } catch (e: Exception) {
+            return result(false, "Could not read latest photo: ${e.message}")
+        }
+        return result(false, "No recent photos found in Gallery.")
+    }
+
+    private fun openWhatsAppChat(contactName: String): JsonObject {
+        val phone = lookupContactPhone(contactName) ?: contactName.filter { it.isDigit() }
+        if (phone.length < 7) return result(false, "Contact '$contactName' not found.")
+        val normalized = if (phone.length == 10) "91$phone" else phone.trimStart('+')
+        val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=$normalized"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(i)
+        return result(true, "Opened WhatsApp chat with $contactName.")
+    }
+
     private fun result(success: Boolean, message: String): JsonObject = JsonObject().apply {
         addProperty("success", success)
         addProperty("verified", success)
@@ -543,5 +1186,7 @@ class JarvisToolExecutor(
 
     companion object {
         private const val TAG = "JarvisToolExecutor"
+        @Volatile
+        private var keepAwakeLock: PowerManager.WakeLock? = null
     }
 }

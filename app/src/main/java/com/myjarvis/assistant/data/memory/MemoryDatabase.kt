@@ -34,6 +34,49 @@ data class ExpenseItem(
     val createdAt: Long
 )
 
+data class VoiceMemoItem(
+    val id: Long,
+    val title: String,
+    val transcript: String,
+    val summary: String,
+    val createdAt: Long
+)
+
+data class ContactAliasItem(
+    val id: Long,
+    val alias: String,
+    val contactName: String,
+    val phoneNumber: String
+)
+
+data class ClipboardItem(
+    val id: Long,
+    val text: String,
+    val createdAt: Long
+)
+
+data class HabitItem(
+    val id: Long,
+    val name: String,
+    val emoji: String,
+    val targetPerDay: Int,
+    val createdAt: Long
+)
+
+data class SosContactItem(
+    val id: Long,
+    val name: String,
+    val phone: String
+)
+
+data class VaultEntryItem(
+    val id: Long,
+    val title: String,
+    val category: String,
+    val encryptedBlob: String,
+    val createdAt: Long
+)
+
 class MemoryDatabase(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
@@ -95,6 +138,86 @@ class MemoryDatabase(context: Context) :
             put("updated_at", System.currentTimeMillis())
         }
         db.insert("chat_sessions", null, cv)
+        createV3Tables(db)
+        createV4Tables(db)
+    }
+
+    private fun createV4Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS habits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                emoji TEXT NOT NULL DEFAULT '✨',
+                target_per_day INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS habit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                habit_id INTEGER NOT NULL,
+                date_key TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(habit_id, date_key)
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sos_contacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                phone TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vault_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'Secret Note',
+                encrypted_blob TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createV3Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS voice_memos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                transcript TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS contact_aliases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alias TEXT NOT NULL,
+                contact_name TEXT NOT NULL,
+                phone_number TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS clipboard_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -139,6 +262,12 @@ class MemoryDatabase(context: Context) :
                 put("updated_at", System.currentTimeMillis())
             }
             db.insertWithOnConflict("chat_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+        if (oldVersion < 3) {
+            createV3Tables(db)
+        }
+        if (oldVersion < 4) {
+            createV4Tables(db)
         }
     }
 
@@ -350,6 +479,262 @@ class MemoryDatabase(context: Context) :
         return getExpenses().filter { it.createdAt >= dayAgo }.sumOf { it.amount }
     }
 
+    // ==================== VOICE MEMOS ====================
+    fun addVoiceMemo(title: String, transcript: String, summary: String = ""): Long {
+        val cv = ContentValues().apply {
+            put("title", title.trim().ifEmpty { "Voice Memo" })
+            put("transcript", transcript.trim())
+            put("summary", summary.trim())
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("voice_memos", null, cv)
+    }
+
+    fun updateVoiceMemoSummary(id: Long, summary: String) {
+        val cv = ContentValues().apply { put("summary", summary.trim()) }
+        writableDatabase.update("voice_memos", cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    fun getVoiceMemos(): List<VoiceMemoItem> {
+        val list = mutableListOf<VoiceMemoItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, title, transcript, summary, created_at FROM voice_memos ORDER BY created_at DESC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(VoiceMemoItem(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4)))
+            }
+        }
+        return list
+    }
+
+    fun deleteVoiceMemo(id: Long) {
+        writableDatabase.delete("voice_memos", "id = ?", arrayOf(id.toString()))
+    }
+
+    // ==================== CONTACT ALIASES ====================
+    fun addContactAlias(alias: String, contactName: String, phoneNumber: String): Long {
+        val cleanAlias = alias.trim()
+        if (cleanAlias.isEmpty() || phoneNumber.isBlank()) return -1L
+        writableDatabase.delete("contact_aliases", "LOWER(alias) = ?", arrayOf(cleanAlias.lowercase()))
+        val cv = ContentValues().apply {
+            put("alias", cleanAlias)
+            put("contact_name", contactName.trim().ifEmpty { cleanAlias })
+            put("phone_number", phoneNumber.trim())
+        }
+        return writableDatabase.insert("contact_aliases", null, cv)
+    }
+
+    fun getContactAliases(): List<ContactAliasItem> {
+        val list = mutableListOf<ContactAliasItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, alias, contact_name, phone_number FROM contact_aliases ORDER BY alias ASC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(ContactAliasItem(c.getLong(0), c.getString(1), c.getString(2), c.getString(3)))
+            }
+        }
+        return list
+    }
+
+    fun findAliasPhone(query: String): String? {
+        val q = query.trim().lowercase()
+        return getContactAliases().firstOrNull {
+            it.alias.lowercase() == q || it.contactName.lowercase() == q || q.contains(it.alias.lowercase())
+        }?.phoneNumber
+    }
+
+    fun deleteContactAlias(id: Long) {
+        writableDatabase.delete("contact_aliases", "id = ?", arrayOf(id.toString()))
+    }
+
+    // ==================== SMART CLIPBOARD HISTORY ====================
+    fun addClipboardText(text: String): Long {
+        val clean = text.trim()
+        if (clean.length < 2) return -1L
+        val latest = getClipboardItems(1).firstOrNull()
+        if (latest != null && latest.text == clean) return latest.id
+        writableDatabase.delete("clipboard_items", "text = ?", arrayOf(clean))
+        val cv = ContentValues().apply {
+            put("text", clean.take(4000))
+            put("created_at", System.currentTimeMillis())
+        }
+        val id = writableDatabase.insert("clipboard_items", null, cv)
+        writableDatabase.execSQL(
+            "DELETE FROM clipboard_items WHERE id NOT IN (SELECT id FROM clipboard_items ORDER BY id DESC LIMIT 40)"
+        )
+        return id
+    }
+
+    fun getClipboardItems(limit: Int = 40): List<ClipboardItem> {
+        val list = mutableListOf<ClipboardItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, text, created_at FROM clipboard_items ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(ClipboardItem(c.getLong(0), c.getString(1), c.getLong(2)))
+            }
+        }
+        return list
+    }
+
+    fun deleteClipboardItem(id: Long) {
+        writableDatabase.delete("clipboard_items", "id = ?", arrayOf(id.toString()))
+    }
+
+    fun clearClipboardHistory() {
+        writableDatabase.delete("clipboard_items", null, null)
+    }
+
+    // ==================== HABITS & STREAKS (v5.0) ====================
+    fun ensureStarterHabits() {
+        if (getHabits().isNotEmpty()) return
+        addHabit("Drink Water", "💧", 8)
+        addHabit("Workout", "🏋️", 1)
+        addHabit("Reading", "📖", 1)
+        addHabit("Deep Coding", "💻", 1)
+    }
+
+    fun addHabit(name: String, emoji: String = "✨", targetPerDay: Int = 1): Long {
+        val clean = name.trim()
+        if (clean.isEmpty()) return -1L
+        val cv = ContentValues().apply {
+            put("name", clean)
+            put("emoji", emoji.ifBlank { "✨" })
+            put("target_per_day", targetPerDay.coerceIn(1, 20))
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("habits", null, cv)
+    }
+
+    fun getHabits(): List<HabitItem> {
+        val list = mutableListOf<HabitItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, name, emoji, target_per_day, created_at FROM habits ORDER BY id ASC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(HabitItem(c.getLong(0), c.getString(1), c.getString(2), c.getInt(3), c.getLong(4)))
+            }
+        }
+        return list
+    }
+
+    fun deleteHabit(id: Long) {
+        writableDatabase.delete("habit_logs", "habit_id = ?", arrayOf(id.toString()))
+        writableDatabase.delete("habits", "id = ?", arrayOf(id.toString()))
+    }
+
+    fun getHabitCount(habitId: Long, dateKey: String): Int {
+        readableDatabase.rawQuery(
+            "SELECT count FROM habit_logs WHERE habit_id = ? AND date_key = ?",
+            arrayOf(habitId.toString(), dateKey)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun incrementHabit(habitId: Long, dateKey: String, delta: Int = 1): Int {
+        val current = getHabitCount(habitId, dateKey)
+        val next = (current + delta).coerceAtLeast(0)
+        val cv = ContentValues().apply {
+            put("habit_id", habitId)
+            put("date_key", dateKey)
+            put("count", next)
+        }
+        writableDatabase.insertWithOnConflict("habit_logs", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return next
+    }
+
+    fun logHabitByName(query: String, dateKey: String, delta: Int = 1): Pair<Boolean, String> {
+        ensureStarterHabits()
+        val q = query.trim().lowercase()
+        val match = getHabits().firstOrNull {
+            it.name.lowercase() == q || it.name.lowercase().contains(q) || q.contains(it.name.lowercase())
+        } ?: return false to "No habit found matching '$query'."
+        val newVal = incrementHabit(match.id, dateKey, delta)
+        val doneTag = if (newVal >= match.targetPerDay) " (Daily goal reached!)" else ""
+        return true to "${match.emoji} ${match.name}: $newVal/${match.targetPerDay}$doneTag"
+    }
+
+    fun getHabitStreak(habit: HabitItem, recentDateKeysDesc: List<String>): Int {
+        var streak = 0
+        for (dk in recentDateKeysDesc) {
+            val cnt = getHabitCount(habit.id, dk)
+            if (cnt >= habit.targetPerDay) {
+                streak++
+            } else {
+                if (dk == recentDateKeysDesc.firstOrNull()) continue // today not finished yet doesn't break yesterday's streak
+                break
+            }
+        }
+        return streak
+    }
+
+    fun getTodayHabitsSummary(todayKey: String): String {
+        val habits = getHabits()
+        if (habits.isEmpty()) return "No daily habits tracked yet."
+        val doneCount = habits.count { getHabitCount(it.id, todayKey) >= it.targetPerDay }
+        val details = habits.joinToString(", ") { h ->
+            "${h.name} ${getHabitCount(h.id, todayKey)}/${h.targetPerDay}"
+        }
+        return "Habits today: $doneCount of ${habits.size} completed ($details)."
+    }
+
+    // ==================== SOS EMERGENCY CONTACTS (v5.0) ====================
+    fun addSosContact(name: String, phone: String): Long {
+        val cleanName = name.trim()
+        val cleanPhone = phone.trim()
+        if (cleanName.isEmpty() || cleanPhone.isEmpty()) return -1L
+        val cv = ContentValues().apply {
+            put("name", cleanName)
+            put("phone", cleanPhone)
+        }
+        return writableDatabase.insert("sos_contacts", null, cv)
+    }
+
+    fun getSosContacts(): List<SosContactItem> {
+        val list = mutableListOf<SosContactItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, name, phone FROM sos_contacts ORDER BY id ASC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(SosContactItem(c.getLong(0), c.getString(1), c.getString(2)))
+            }
+        }
+        return list
+    }
+
+    fun deleteSosContact(id: Long) {
+        writableDatabase.delete("sos_contacts", "id = ?", arrayOf(id.toString()))
+    }
+
+    // ==================== PRIVATE ENCRYPTED VAULT (v5.0) ====================
+    fun addVaultEntry(title: String, category: String, encryptedBlob: String): Long {
+        val cv = ContentValues().apply {
+            put("title", title.trim().ifEmpty { "Secret Note" })
+            put("category", category.ifBlank { "Secret Note" })
+            put("encrypted_blob", encryptedBlob)
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insert("vault_entries", null, cv)
+    }
+
+    fun getVaultEntries(): List<VaultEntryItem> {
+        val list = mutableListOf<VaultEntryItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, title, category, encrypted_blob, created_at FROM vault_entries ORDER BY created_at DESC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(VaultEntryItem(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4)))
+            }
+        }
+        return list
+    }
+
+    fun deleteVaultEntry(id: Long) {
+        writableDatabase.delete("vault_entries", "id = ?", arrayOf(id.toString()))
+    }
+
     // ==================== BACKUP & RESTORE ====================
     fun exportBackupJson(prefs: JarvisPreferences): String {
         val root = JsonObject()
@@ -467,6 +852,6 @@ class MemoryDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "jarvis_memory.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 4
     }
 }

@@ -119,5 +119,68 @@ class JarvisNotificationListenerService : NotificationListenerService() {
                 false to "Quick reply failed: ${e.message}"
             }
         }
+
+        fun clearAllNotifications(): Pair<Boolean, String> {
+            val svc = instance
+            if (svc != null) {
+                return try {
+                    val count = svc.activeNotifications?.count { it.isClearable } ?: 0
+                    svc.cancelAllNotifications()
+                    true to if (count > 0) "Cleared $count notification(s)." else "All clearable notifications cleared."
+                } catch (e: Exception) {
+                    false to "Failed clearing notifications: ${e.message}"
+                }
+            }
+            // Fallback via Accessibility Service notification shade
+            val acc = com.myjarvis.assistant.automation.accessibility.JarvisAccessibilityService.instance
+            if (acc != null) {
+                return acc.clearNotificationsViaShade()
+            }
+            return false to "Enable Notification Access or Accessibility Service in Permissions to clear notifications."
+        }
+
+        fun clearNotificationsForApp(appQuery: String): Pair<Boolean, String> {
+            val svc = instance ?: return clearAllNotifications()
+            val q = appQuery.trim().lowercase()
+            return try {
+                var cleared = 0
+                svc.activeNotifications?.forEach { sbn ->
+                    val pkg = sbn.packageName.lowercase()
+                    val title = sbn.notification?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.lowercase().orEmpty()
+                    if (sbn.isClearable && (pkg.contains(q) || title.contains(q))) {
+                        svc.cancelNotification(sbn.key)
+                        cleared++
+                    }
+                }
+                true to if (cleared > 0) "Cleared $cleared notification(s) for '$appQuery'." else "No active notifications matched '$appQuery'."
+            } catch (e: Exception) {
+                false to "Error clearing app notifications: ${e.message}"
+            }
+        }
+
+        fun getActiveNotificationsSummary(limit: Int = 8): String {
+            val svc = instance ?: return "Notification Listener is not active. Enable Notification Access in Permissions to read notifications."
+            val list = try {
+                svc.activeNotifications?.filter { it.packageName != svc.packageName } ?: emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (list.isEmpty()) return "You have no active notifications right now."
+            val pm = svc.packageManager
+            val lines = list.take(limit).mapNotNull { sbn ->
+                val extras = sbn.notification?.extras ?: return@mapNotNull null
+                val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+                if (title.isBlank() && text.isBlank()) return@mapNotNull null
+                val appLabel = try {
+                    pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
+                } catch (_: Exception) {
+                    sbn.packageName.substringAfterLast(".")
+                }
+                "$appLabel — $title: ${text.take(90)}"
+            }
+            return if (lines.isEmpty()) "No readable notifications right now."
+            else "You have ${lines.size} notification(s):\n" + lines.joinToString("\n• ", prefix = "• ")
+        }
     }
 }

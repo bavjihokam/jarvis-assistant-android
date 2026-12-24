@@ -4,8 +4,10 @@ import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -30,6 +32,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.myjarvis.assistant.JarvisApp
 import com.myjarvis.assistant.R
+import com.myjarvis.assistant.automation.BatteryGuardianMonitor
 import com.myjarvis.assistant.automation.JarvisToolExecutor
 import com.myjarvis.assistant.automation.LocalFastPathRouter
 import com.myjarvis.assistant.camera.CameraVisionController
@@ -44,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -65,8 +69,14 @@ class JarvisConversationService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var micJob: Job? = null
+    private var audioPlayJob: Job? = null
+    private var audioQueue: Channel<ByteArray>? = null
     private var screenLoopJob: Job? = null
     private var audioTrack: AudioTrack? = null
+    @Volatile
+    private var isSpeakerPlayingNow: Boolean = false
+    @Volatile
+    private var lastSpeakerAudioMs: Long = 0L
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -76,6 +86,15 @@ class JarvisConversationService : Service() {
     private val assistantTextBuffer = StringBuilder()
     private val userTextBuffer = StringBuilder()
     private var toolCallsThisTurn = 0
+
+    private val batteryGuardianReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val alert = BatteryGuardianMonitor.checkAndNotify(context, intent)
+            if (!alert.isNullOrBlank()) {
+                fastPathRouter.speakLocal(alert)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -100,6 +119,10 @@ class JarvisConversationService : Service() {
         // Pre-warm offline Vosk & Speaker models
         scope.launch {
             VoskModelManager.ensureInitialized(applicationContext)
+        }
+        try {
+            registerReceiver(batteryGuardianReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } catch (_: Exception) {
         }
     }
 
@@ -212,14 +235,13 @@ class JarvisConversationService : Service() {
         if (!geminiClient.isConnected) {
             startLiveConversation()
             scope.launch {
-                repeat(25) {
+                repeat(80) {
                     if (geminiClient.isConnected) {
-                        delay(350)
                         geminiClient.sendTextTurn(text)
                         updateState(ConversationState.THINKING)
                         return@launch
                     }
-                    delay(200)
+                    delay(50)
                 }
             }
         } else {
@@ -257,10 +279,12 @@ class JarvisConversationService : Service() {
             if (JarvisApp.instance.prefs.silentExecutionMode &&
                 JarvisRuntimeState.state.value == ConversationState.EXECUTING
             ) return
+            lastSpeakerAudioMs = System.currentTimeMillis()
             if (JarvisRuntimeState.state.value != ConversationState.SPEAKING) {
                 updateState(ConversationState.SPEAKING)
             }
-            playAudioChunk(pcm24kBytes)
+            // Non-blocking enqueue so OkHttp WebSocket thread never stalls
+            audioQueue?.trySend(pcm24kBytes)
         }
 
         override fun onUserTranscript(text: String) {
@@ -287,14 +311,22 @@ class JarvisConversationService : Service() {
                 assistantTextBuffer.clear()
             }
             toolCallsThisTurn = 0
-            if (geminiClient.isConnected) {
+            if (geminiClient.isConnected && !isSpeakerPlayingNow) {
                 updateState(ConversationState.LISTENING)
             }
         }
 
         override fun onInterrupted() {
-            stopAudioTrack()
-            initAudioTrack()
+            // Instant barge-in flush without expensive AudioTrack recreate
+            while (audioQueue?.tryReceive()?.isSuccess == true) { /* drain pending chunks */ }
+            isSpeakerPlayingNow = false
+            try {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.play()
+            } catch (_: Exception) {
+                initAudioTrack()
+            }
             assistantTextBuffer.clear()
             updateState(ConversationState.LISTENING)
         }
@@ -358,8 +390,10 @@ class JarvisConversationService : Service() {
             var recorder: AudioRecord? = null
             var aec: AcousticEchoCanceler? = null
             try {
+                // VOICE_RECOGNITION gives crystal-clear far-field speech on MediaTek/ColorOS
+                // (avoids VOICE_COMMUNICATION earpiece attenuation and muffled NoiseSuppressor)
                 recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     rate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -370,8 +404,14 @@ class JarvisConversationService : Service() {
                     aec?.enabled = true
                 }
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) return@launch
-                val shorts = ShortArray(1600) // 100ms chunks
+                val shorts = ShortArray(640) // 40ms ultra-low-latency chunks
                 val bytes = ByteArray(shorts.size * 2)
+                val gainBoost = 1.45f
+                val preRoll = ArrayDeque<ByteArray>(6) // 200ms pre-roll so first syllable is never clipped
+                var noiseFloor = 0.015f
+                var userSpeaking = false
+                var speechFrames = 0
+                var silentFramesAfterSpeech = 0
                 recorder.startRecording()
 
                 while (isActive && geminiClient.isConnected) {
@@ -379,6 +419,13 @@ class JarvisConversationService : Service() {
                     if (read <= 0) continue
                     if (JarvisRuntimeState.isMicMuted.value) {
                         JarvisRuntimeState.setAudioLevel(0f)
+                        if (userSpeaking) {
+                            userSpeaking = false
+                            speechFrames = 0
+                            silentFramesAfterSpeech = 0
+                            geminiClient.sendAudioStreamEnd()
+                        }
+                        preRoll.clear()
                         continue
                     }
 
@@ -386,16 +433,81 @@ class JarvisConversationService : Service() {
                     val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
                     bb.clear()
                     for (i in 0 until read) {
-                        val s = shorts[i]
-                        bb.putShort(s)
-                        val norm = s / 32768.0
+                        val boosted = (shorts[i] * gainBoost).toInt().coerceIn(-32768, 32767).toShort()
+                        bb.putShort(boosted)
+                        val norm = boosted / 32768.0
                         sum += norm * norm
                     }
                     val rms = sqrt(sum / read).toFloat()
-                    if (JarvisRuntimeState.state.value != ConversationState.SPEAKING) {
-                        JarvisRuntimeState.setAudioLevel((rms * 4.5f).coerceIn(0f, 1f))
+                    val chunk = bytes.copyOf(read * 2)
+
+                    // Smart Echo Gate: while AudioTrack is ACTUALLY playing (plus 380ms room reverb tail),
+                    // block loudspeaker echo unless user speaks loudly close to mic for intentional barge-in.
+                    val isSpeakingNow = isSpeakerPlayingNow ||
+                        (System.currentTimeMillis() - lastSpeakerAudioMs) < 380L
+                    if (isSpeakingNow) {
+                        if (rms < 0.28f) {
+                            userSpeaking = false
+                            speechFrames = 0
+                            silentFramesAfterSpeech = 0
+                            preRoll.clear()
+                            continue
+                        }
                     }
-                    geminiClient.sendPcmAudio(bytes.copyOf(read * 2))
+
+                    val startThresh = maxOf(noiseFloor * 2.4f, 0.032f)
+                    val keepThresh = maxOf(noiseFloor * 1.65f, 0.020f)
+
+                    if (!userSpeaking) {
+                        // Track ambient room noise floor smoothly while user is quiet
+                        if (rms < startThresh) {
+                            noiseFloor = (noiseFloor * 0.92f + rms * 0.08f).coerceIn(0.005f, 0.075f)
+                            if (preRoll.size >= 5) preRoll.removeFirst()
+                            preRoll.addLast(chunk)
+                            JarvisRuntimeState.setAudioLevel((rms * 2.0f).coerceIn(0f, 0.15f))
+                            // Do NOT flood Gemini with idle fan/room hiss
+                            continue
+                        } else {
+                            // Speech started! Flush 200ms pre-roll + stream live voice immediately
+                            userSpeaking = true
+                            speechFrames = 1
+                            silentFramesAfterSpeech = 0
+                            if (JarvisRuntimeState.state.value != ConversationState.LISTENING && !isSpeakingNow) {
+                                updateState(ConversationState.LISTENING)
+                            }
+                            while (preRoll.isNotEmpty()) {
+                                geminiClient.sendPcmAudio(preRoll.removeFirst())
+                            }
+                            geminiClient.sendPcmAudio(chunk)
+                            JarvisRuntimeState.setAudioLevel((rms * 4.5f).coerceIn(0.15f, 1f))
+                        }
+                    } else {
+                        // Actively streaming user speech (and short trailing tail)
+                        geminiClient.sendPcmAudio(chunk)
+                        if (!isSpeakingNow) {
+                            JarvisRuntimeState.setAudioLevel((rms * 4.5f).coerceIn(0.05f, 1f))
+                        }
+                        if (rms >= keepThresh) {
+                            speechFrames++
+                            silentFramesAfterSpeech = 0
+                        } else {
+                            silentFramesAfterSpeech++
+                            // 16 frames * 40ms = 640ms clear silence → instant server turn commit!
+                            if (silentFramesAfterSpeech >= 16) {
+                                val hadRealSpeech = speechFrames >= 3
+                                userSpeaking = false
+                                speechFrames = 0
+                                silentFramesAfterSpeech = 0
+                                preRoll.clear()
+                                if (hadRealSpeech) {
+                                    geminiClient.sendAudioStreamEnd()
+                                    if (JarvisRuntimeState.state.value == ConversationState.LISTENING) {
+                                        updateState(ConversationState.THINKING)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (e: SecurityException) {
                 Log.e(TAG, "Mic permission missing", e)
@@ -422,8 +534,8 @@ class JarvisConversationService : Service() {
         val rate = 24000
         val minBuf = AudioTrack.getMinBufferSize(
             rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4800)
-        audioTrack = AudioTrack.Builder()
+        ).coerceAtLeast(2400)
+        val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -437,10 +549,31 @@ class JarvisConversationService : Service() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf * 2)
+            .setBufferSizeInBytes(minBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+        audioTrack = builder.build()
         audioTrack?.play()
+
+        val queue = Channel<ByteArray>(Channel.UNLIMITED)
+        audioQueue = queue
+        audioPlayJob = scope.launch {
+            for (chunk in queue) {
+                isSpeakerPlayingNow = true
+                lastSpeakerAudioMs = System.currentTimeMillis()
+                playAudioChunk(chunk)
+                lastSpeakerAudioMs = System.currentTimeMillis()
+                if (queue.isEmpty) {
+                    isSpeakerPlayingNow = false
+                    if (geminiClient.isConnected && JarvisRuntimeState.state.value == ConversationState.SPEAKING) {
+                        updateState(ConversationState.LISTENING)
+                    }
+                }
+            }
+            isSpeakerPlayingNow = false
+        }
     }
 
     private fun playAudioChunk(pcmBytes: ByteArray) {
@@ -462,6 +595,11 @@ class JarvisConversationService : Service() {
     }
 
     private fun stopAudioTrack() {
+        isSpeakerPlayingNow = false
+        audioPlayJob?.cancel()
+        audioPlayJob = null
+        audioQueue?.close()
+        audioQueue = null
         try {
             audioTrack?.pause()
             audioTrack?.flush()
@@ -590,6 +728,7 @@ class JarvisConversationService : Service() {
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(batteryGuardianReceiver) } catch (_: Exception) {}
         stopEverything()
         fastPathRouter.shutdown()
         scope.cancel()

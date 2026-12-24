@@ -89,10 +89,12 @@ private fun ApiConnectionScreen(onBack: () -> Unit) {
     var customGateway by remember { mutableStateOf(prefs.customGatewayUrl) }
     var testing by remember { mutableStateOf(false) }
     var pingMs by remember { mutableStateOf<Long?>(null) }
+    var testOk by remember { mutableStateOf(true) }
     var testMsg by remember { mutableStateOf<String?>(null) }
 
     val modelOptions = listOf(
-        GeminiConstants.AVAILABLE_MODELS[0] to "gemini-2.5-flash-native-audio (Ultra-Low Latency Live • Recommended)",
+        GeminiConstants.AVAILABLE_MODELS[0] to "gemini-2.5-flash-native-audio-12-2025 (Latest Ultra-Low Latency • Recommended)",
+        GeminiConstants.AVAILABLE_MODELS[1] to "gemini-2.5-flash-native-audio-09-2025 (Previous Native Audio)",
         GeminiConstants.AVAILABLE_MODELS[2] to "gemini-2.0-flash-live-001 (Flagship Conversational Intelligence)",
         GeminiConstants.AVAILABLE_MODELS[3] to "gemini-2.0-flash-exp (Balanced Multi-Modal Autonomous Agent)"
     )
@@ -155,6 +157,7 @@ private fun ApiConnectionScreen(onBack: () -> Unit) {
                             scope.launch {
                                 val (ok, ms, msg) = GeminiLiveClient.testApiKey(apiKey)
                                 pingMs = if (ms > 0) ms else null
+                                testOk = ok
                                 testMsg = msg
                                 testing = false
                                 if (!ok) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -187,19 +190,19 @@ private fun ApiConnectionScreen(onBack: () -> Unit) {
                 }
                 testMsg?.let { msg ->
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(msg, fontFamily = JarvisSerif, fontSize = 12.sp, color = p.badgeGreenText)
+                    Text(msg, fontFamily = JarvisSerif, fontSize = 12.sp, color = if (testOk) p.badgeGreenText else p.danger)
                 }
             }
 
             Text("API Credentials", fontFamily = JarvisSerif, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textSecondary)
             JarvisCard {
                 Text("Gemini API Key", fontFamily = JarvisSerif, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-                Text("Direct authorization key from Google AI Studio", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textSecondary)
+                Text("Supports both Google AI Studio (AIzaSy...) & Vertex Express (AQ.) keys", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textSecondary)
                 Spacer(modifier = Modifier.height(12.dp))
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
-                    label = { Text("AIzaSy...", fontFamily = JarvisSerif) },
+                    label = { Text("AIzaSy... or AQ....", fontFamily = JarvisSerif) },
                     singleLine = true,
                     visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {

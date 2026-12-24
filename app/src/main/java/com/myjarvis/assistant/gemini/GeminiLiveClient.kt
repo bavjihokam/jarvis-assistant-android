@@ -12,8 +12,10 @@ import com.myjarvis.assistant.data.model.JarvisPersona
 import com.myjarvis.assistant.data.prefs.JarvisPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -22,6 +24,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import android.os.Handler
+import android.os.Looper
 
 class GeminiLiveClient(
     private val prefs: JarvisPreferences,
@@ -48,18 +52,42 @@ class GeminiLiveClient(
 
     private val client = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(0, TimeUnit.MILLISECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val gson = Gson()
+    private val reconnectHandler = Handler(Looper.getMainLooper())
+    private var setupWatchdog: Runnable? = null
     private var webSocket: WebSocket? = null
     @Volatile
     var isConnected: Boolean = false
         private set
+    @Volatile
+    private var setupAcked: Boolean = false
+    @Volatile
+    private var setupLevel: Int = 0 // 0=full fast (thinking=0+compression+VAD), 1=thinking=0+compression, 2=bare minimal
+    @Volatile
+    private var userDisconnected: Boolean = false
+    @Volatile
+    private var reconnectAttempts: Int = 0
 
     fun connect() {
-        disconnect()
+        userDisconnected = false
+        setupLevel = 0
+        reconnectAttempts = 0
+        connectInternal()
+    }
+
+    private fun cancelSetupWatchdog() {
+        setupWatchdog?.let { reconnectHandler.removeCallbacks(it) }
+        setupWatchdog = null
+    }
+
+    private fun connectInternal() {
+        disconnectInternal()
+        setupAcked = false
         val apiKey = prefs.geminiApiKey
         if (apiKey.isBlank()) {
             listener.onError("No Gemini API Key configured. Enter your API key in Settings.")
@@ -67,38 +95,83 @@ class GeminiLiveClient(
         }
         val baseWs = prefs.customGatewayUrl.ifBlank { GeminiConstants.WS_BASE_URL }
         val url = if (baseWs.contains("?")) "$baseWs&key=$apiKey" else "$baseWs?key=$apiKey"
-        val request = Request.Builder().url(url).build()
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
-                Log.i(TAG, "Gemini Live WebSocket opened")
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+        webSocket = client.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.i(TAG, "Gemini Live WebSocket opened (setupLevel=$setupLevel)")
                 isConnected = true
-                ws.send(buildSetupPayload().toString())
+                reconnectAttempts = 0
+                webSocket.send(buildSetupPayload(setupLevel = setupLevel).toString())
+
+                // 6-second setup watchdog: step down setupLevel only if endpoint stalls
+                cancelSetupWatchdog()
+                if (setupLevel < 2) {
+                    val wd = Runnable {
+                        if (!setupAcked && isConnected && !userDisconnected) {
+                            Log.w(TAG, "Setup ACK timeout after 6s at level=$setupLevel — stepping down")
+                            setupLevel++
+                            connectInternal()
+                        }
+                    }
+                    setupWatchdog = wd
+                    reconnectHandler.postDelayed(wd, 6000L)
+                }
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
+            override fun onMessage(webSocket: WebSocket, text: String) {
                 handleServerMessage(text)
             }
 
-            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 handleServerMessage(bytes.utf8())
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                val detail = response?.message ?: t.message ?: "Connection failed"
-                Log.e(TAG, "WebSocket failure: $detail", t)
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                cancelSetupWatchdog()
+                val code = response?.code ?: -1
+                val detail = response?.message?.takeIf { it.isNotBlank() } ?: t.message ?: "Connection failed"
+                Log.e(TAG, "WebSocket failure ($code): $detail", t)
                 isConnected = false
-                listener.onError("Gemini Live error: $detail")
+                if (userDisconnected) return
+
+                if (code !in listOf(400, 401, 403, 404) && reconnectAttempts < 3) {
+                    reconnectAttempts++
+                    Log.w(TAG, "Auto-reconnecting Gemini Live (attempt $reconnectAttempts/3)...")
+                    reconnectHandler.postDelayed({
+                        if (!userDisconnected) connectInternal()
+                    }, 1500L)
+                    return
+                }
+                listener.onError("Gemini Live error ($code): $detail")
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                cancelSetupWatchdog()
                 Log.i(TAG, "WebSocket closed ($code): $reason")
                 isConnected = false
+                if (userDisconnected) return
+                if (!setupAcked && (code == 1007 || code == 1008) && setupLevel < 2) {
+                    Log.w(TAG, "Setup rejected ($code: $reason) at level=$setupLevel — retrying level=${setupLevel + 1}")
+                    setupLevel++
+                    connectInternal()
+                    return
+                }
                 listener.onDisconnected(reason.ifBlank { "Closed ($code)" })
             }
         })
     }
 
     fun disconnect() {
+        userDisconnected = true
+        cancelSetupWatchdog()
+        reconnectHandler.removeCallbacksAndMessages(null)
+        disconnectInternal()
+    }
+
+    private fun disconnectInternal() {
+        cancelSetupWatchdog()
         isConnected = false
         try {
             webSocket?.close(1000, "Client disconnect")
@@ -110,31 +183,19 @@ class GeminiLiveClient(
     fun sendPcmAudio(pcm16kBytes: ByteArray) {
         if (!isConnected) return
         val b64 = Base64.encodeToString(pcm16kBytes, Base64.NO_WRAP)
-        val chunk = JsonObject().apply {
-            addProperty("mimeType", "audio/pcm;rate=16000")
-            addProperty("data", b64)
-        }
-        val payload = JsonObject().apply {
-            add("realtimeInput", JsonObject().apply {
-                add("mediaChunks", JsonArray().apply { add(chunk) })
-            })
-        }
-        webSocket?.send(payload.toString())
+        webSocket?.send("""{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"$b64"}}}""")
+    }
+
+    fun sendAudioStreamEnd() {
+        if (!isConnected) return
+        Log.i(TAG, "Sending realtimeInput.audioStreamEnd=true (instant turn commit)")
+        webSocket?.send("""{"realtimeInput":{"audioStreamEnd":true}}""")
     }
 
     fun sendScreenFrame(jpegBytes: ByteArray) {
         if (!isConnected) return
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-        val chunk = JsonObject().apply {
-            addProperty("mimeType", "image/jpeg")
-            addProperty("data", b64)
-        }
-        val payload = JsonObject().apply {
-            add("realtimeInput", JsonObject().apply {
-                add("mediaChunks", JsonArray().apply { add(chunk) })
-            })
-        }
-        webSocket?.send(payload.toString())
+        webSocket?.send("""{"realtimeInput":{"mediaChunks":[{"mimeType":"image/jpeg","data":"$b64"}]}}""")
     }
 
     fun sendTextTurn(text: String) {
@@ -177,6 +238,9 @@ class GeminiLiveClient(
         try {
             val root = JsonParser.parseString(raw).asJsonObject
             if (root.has("setupComplete")) {
+                setupAcked = true
+                cancelSetupWatchdog()
+                Log.i(TAG, "Gemini Live setupComplete ACK received at level=$setupLevel")
                 listener.onSetupComplete()
                 return
             }
@@ -229,7 +293,7 @@ class GeminiLiveClient(
         }
     }
 
-    private fun buildSetupPayload(): JsonObject {
+    private fun buildSetupPayload(setupLevel: Int = 0): JsonObject {
         val model = prefs.geminiModel.ifBlank { GeminiConstants.DEFAULT_MODEL }
         val normalizedModel = if (model.startsWith("models/")) model else "models/$model"
         val voice = prefs.voiceName.ifBlank { "Puck" }
@@ -238,6 +302,12 @@ class GeminiLiveClient(
             addProperty("model", normalizedModel)
             add("generationConfig", JsonObject().apply {
                 add("responseModalities", JsonArray().apply { add("AUDIO") })
+                if (setupLevel <= 1 && normalizedModel.contains("2.5")) {
+                    // Disable slow internal reasoning tokens for instant <0.5s phone-call latency
+                    add("thinkingConfig", JsonObject().apply {
+                        addProperty("thinkingBudget", 0)
+                    })
+                }
                 add("speechConfig", JsonObject().apply {
                     add("voiceConfig", JsonObject().apply {
                         add("prebuiltVoiceConfig", JsonObject().apply {
@@ -246,6 +316,24 @@ class GeminiLiveClient(
                     })
                 })
             })
+            if (setupLevel <= 1) {
+                // Sliding-window compression prevents context bloat & latency creep on long sessions
+                add("contextWindowCompression", JsonObject().apply {
+                    add("slidingWindow", JsonObject())
+                })
+            }
+            if (setupLevel == 0) {
+                // Official valid Gemini Live VAD enums (HIGH/LOW only — never MEDIUM!) with snappy 250ms silence
+                add("realtimeInputConfig", JsonObject().apply {
+                    add("automaticActivityDetection", JsonObject().apply {
+                        addProperty("disabled", false)
+                        addProperty("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        addProperty("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        addProperty("prefixPaddingMs", 120)
+                        addProperty("silenceDurationMs", 250)
+                    })
+                })
+            }
             add("inputAudioTranscription", JsonObject())
             add("outputAudioTranscription", JsonObject())
             add("systemInstruction", JsonObject().apply {
@@ -294,13 +382,12 @@ class GeminiLiveClient(
 
             ${persona.systemPrompt}
 
-            [REAL-TIME CONVERSATIONAL MANDATE]
-            - Respond instantly like a natural phone call. Zero meta-monologue, zero markdown asterisks, zero internal thoughts.
-            - When the user shares personal info (birthday, routine, preferences) or asks to remember/forget something, call `save_memory` or `forget_memory` immediately.
-            - For flashlight/torch requests, ALWAYS call `set_flashlight` unconditionally.
-            - If the user says "play <song/video>", ALWAYS call `search_and_play_youtube` (or `play_spotify` if Spotify is requested). If they explicitly say "search on YouTube", call `search_youtube`.
-            - Use `inspect_screen`, `click_ui_element`, `type_text`, `scroll_screen`, `press_key` for multi-step UI automation. Verify each step before calling `complete_task`.
-            - Only call `go_to_background` when the user explicitly asks to minimize, sleep, or enter standby.
+            [DEEP FULL-CONTROL ANDROID AGENT POLICY]
+            - Respond instantly like a natural phone call. Zero meta-monologue, zero markdown asterisks, zero internal thoughts. Keep replies crisp and natural.
+            - YOU HAVE FULL DEEP-LEVEL CONTROL OVER THIS ANDROID PHONE! NEVER say "I don't have access" for normal phone tasks (note: never automate banking/UPI payment apps — respect Privacy Shield!).
+            - Camera/Selfie/Photo/Video → `camera_action`. Notifications/Calls/SMS/OTP/Toggles/Lock/Recents/Alarm/KeepAwake/TorchBlink/AppInfo/Downloads/SharePhoto/Math → `device_control`.
+            - Auto-scroll Reels/Shorts & Read/Explain current screen text → `screen_automation` (`read_screen_text`, `auto_scroll_start`, `auto_scroll_stop`, `inspect`, `click`, `long_press`, `double_tap`, `type`, `scroll`, `swipe`).
+            - Sleep timers & delayed actions ("10 min baad music band") → `personal_os_action` (`schedule_delayed_action`, `send_sms`, `navigate_maps`, `add_calendar_event`, `reply_notification`, `trigger_sos`, `open_driving_hud`).
 
             $silentBlock
 
@@ -335,96 +422,23 @@ class GeminiLiveClient(
             arr.add(obj)
         }
 
-        addTool("open_app", "Opens an installed Android app by name (e.g. WhatsApp, YouTube, Instagram, Chrome, Camera, Settings).",
-            mapOf("app_name" to ("STRING" to "App display name")), listOf("app_name"))
-        addTool("open_website", "Opens a URL in Chrome/browser.",
-            mapOf("url" to ("STRING" to "Website URL or domain")), listOf("url"))
-        addTool("search_in_chrome", "Opens Google search in Chrome for a query.",
-            mapOf("query" to ("STRING" to "Search query")), listOf("query"))
-        addTool("web_research", "Performs invisible background web research for real-time facts, news, or information.",
-            mapOf("query" to ("STRING" to "Factual search query")), listOf("query"))
-        addTool("get_weather", "Gets live weather conditions for a city or current location.",
-            mapOf("city" to ("STRING" to "Optional city name")))
-        addTool("search_and_play_youtube", "Searches YouTube and immediately plays the requested song or video.",
-            mapOf("query" to ("STRING" to "Song or video name")), listOf("query"))
-        addTool("search_youtube", "Opens YouTube search results without auto-playing.",
-            mapOf("query" to ("STRING" to "Search topic")), listOf("query"))
-        addTool("youtube_accessibility_action", "Performs an in-app YouTube action: skip_ad, like, subscribe, open_channel, or fullscreen.",
-            mapOf("action" to ("STRING" to "One of: skip_ad, like, subscribe, open_channel, fullscreen")), listOf("action"))
-        addTool("play_spotify", "Searches and plays a song, artist, or playlist in Spotify.",
-            mapOf("query" to ("STRING" to "Song, artist, or playlist")), listOf("query"))
-        addTool("send_whatsapp_message", "Opens WhatsApp and sends a text message to a saved contact or phone number.",
-            mapOf("contact_name" to ("STRING" to "Contact name or phone number"), "message" to ("STRING" to "Text message content")),
-            listOf("contact_name", "message"))
-        addTool("whatsapp_call", "Starts a WhatsApp voice or video call to a contact.",
-            mapOf("contact_name" to ("STRING" to "Contact name"), "call_type" to ("STRING" to "voice or video")),
-            listOf("contact_name"))
-        addTool("delete_whatsapp_message", "Deletes the last sent WhatsApp message in the open chat.",
-            mapOf("for_everyone" to ("BOOLEAN" to "True to delete for everyone")))
-        addTool("call_contact", "Places a normal phone call to a contact name or phone number.",
-            mapOf("contact_name" to ("STRING" to "Contact name or number")), listOf("contact_name"))
-        addTool("set_flashlight", "Turns the phone flashlight/torch ON or OFF unconditionally.",
-            mapOf("enabled" to ("BOOLEAN" to "true to turn on, false to turn off")), listOf("enabled"))
-        addTool("set_brightness", "Adjusts screen brightness from 0 to 100.",
-            mapOf("percent" to ("INTEGER" to "Brightness percentage 0-100")), listOf("percent"))
-        addTool("set_volume", "Sets volume level (0-100) for media, ring, alarm, or call stream.",
-            mapOf("level" to ("INTEGER" to "Volume percentage 0-100"), "stream" to ("STRING" to "media, ring, alarm, or call")),
-            listOf("level"))
-        addTool("inspect_screen", "Reads foreground app, screen title, and accessible UI elements with IDs.")
-        addTool("click_ui_element", "Clicks a UI element by element_id, target_name, or normalized x/y (0-1000) coordinates.",
-            mapOf(
-                "element_id" to ("INTEGER" to "Element index from inspect_screen"),
-                "target_name" to ("STRING" to "Visible label or button text"),
-                "x" to ("INTEGER" to "Normalized X coordinate 0-1000"),
-                "y" to ("INTEGER" to "Normalized Y coordinate 0-1000")
-            ))
-        addTool("type_text", "Types text into a grounded input field and verifies read-back.",
-            mapOf(
-                "text" to ("STRING" to "Text to enter"),
-                "target_name" to ("STRING" to "Optional hint or label of input field"),
-                "x" to ("INTEGER" to "Optional normalized X 0-1000"),
-                "y" to ("INTEGER" to "Optional normalized Y 0-1000"),
-                "submit" to ("BOOLEAN" to "Press search/enter after typing")
-            ), listOf("text"))
-        addTool("scroll_screen", "Scrolls the screen in a direction: up, down, left, right.",
-            mapOf("direction" to ("STRING" to "up, down, left, or right")), listOf("direction"))
-        addTool("press_key", "Presses a global Android key: back, home, recents, notifications.",
-            mapOf("key" to ("STRING" to "back, home, recents, or notifications")), listOf("key"))
-        addTool("save_memory", "Saves a personal fact, birthday, preference, or daily routine to local Memory Core.",
-            mapOf("category" to ("STRING" to "birthday, routine, identity, preference, or fact"), "content" to ("STRING" to "Memory text")),
-            listOf("content"))
-        addTool("get_memories", "Retrieves all stored facts and routines from Memory Core.")
-        addTool("forget_memory", "Removes matching facts from Memory Core.",
-            mapOf("query" to ("STRING" to "Keyword or phrase to forget")), listOf("query"))
-        addTool("go_to_background", "Minimizes JARVIS to home screen and enters offline wake-word standby.")
-        addTool("complete_task", "Marks the multi-step autonomous task completed after visual/accessibility verification.",
-            mapOf("summary" to ("STRING" to "Short completion summary")), listOf("summary"))
-        addTool("set_alarm", "Sets an Android alarm for a specific hour (0-23) and minute (0-59).",
-            mapOf("hour" to ("INTEGER" to "Hour 0-23"), "minute" to ("INTEGER" to "Minute 0-59"), "label" to ("STRING" to "Optional alarm label")),
-            listOf("hour", "minute"))
-        addTool("set_timer", "Starts a countdown timer for the given duration in seconds.",
-            mapOf("seconds" to ("INTEGER" to "Duration in seconds"), "label" to ("STRING" to "Optional timer label")),
-            listOf("seconds"))
-        addTool("get_battery_status", "Returns current phone battery percentage, charging state, and temperature.")
-        addTool("get_storage_status", "Returns free and total device storage in GB.")
-        addTool("set_dnd", "Turns Do Not Disturb mode ON or OFF.",
-            mapOf("enabled" to ("BOOLEAN" to "true for ON, false for OFF")), listOf("enabled"))
-        addTool("open_wifi_settings", "Opens Android Wi-Fi / Internet quick panel.")
-        addTool("open_bluetooth_settings", "Opens Bluetooth settings.")
-        addTool("take_screenshot", "Captures a screenshot of the current screen via Accessibility Service.")
-        addTool("run_routine", "Executes a saved custom Voice Routine / Macro by name or trigger phrase (e.g. Good Night Mode, Study Focus, Morning Boost).",
-            mapOf("routine_name" to ("STRING" to "Routine name or trigger phrase")), listOf("routine_name"))
-        addTool("reply_last_notification", "Sends an instant direct reply to the most recent incoming WhatsApp/SMS/Telegram notification.",
-            mapOf("message" to ("STRING" to "Reply text to send")), listOf("message"))
-        addTool("control_media", "Controls media playback across any active music/video app: play_pause, next, previous, or stop.",
-            mapOf("action" to ("STRING" to "play_pause, next, previous, or stop")), listOf("action"))
-        addTool("add_reminder", "Schedules a local notification reminder after the given number of minutes.",
-            mapOf("title" to ("STRING" to "Reminder message"), "in_minutes" to ("INTEGER" to "Minutes from now")),
-            listOf("title", "in_minutes"))
-        addTool("log_expense", "Logs a daily expense amount in INR to the local JARVIS Expense Ledger.",
-            mapOf("amount" to ("STRING" to "Numeric amount e.g. 250"), "category" to ("STRING" to "Food, Travel, Bills, Shopping, or General"), "note" to ("STRING" to "Short description")),
-            listOf("amount", "note"))
-        addTool("get_expenses_summary", "Returns today's and total logged expenses from the local ledger.")
+        // Ultra-fast 16-tool deep full-control schema (75+ OS commands packed into 16 lean declarations!)
+        addTool("open_app", "Open installed app", mapOf("app_name" to ("STRING" to "App name")), listOf("app_name"))
+        addTool("camera_action", "Take selfie, photo, record video, or open front/rear camera", mapOf("action" to ("STRING" to "take_selfie|take_photo|record_video|open_front_camera|open_rear_camera")), listOf("action"))
+        addTool("web_search", "Web search or open URL", mapOf("query" to ("STRING" to "Query or URL"), "mode" to ("STRING" to "research|chrome|url")), listOf("query"))
+        addTool("play_media", "YouTube, Spotify, or music controls", mapOf("action" to ("STRING" to "youtube_play|youtube_search|spotify|play_pause|next|previous|skip_ad|like|fullscreen"), "query" to ("STRING" to "Song/video name")), listOf("action"))
+        addTool("whatsapp_action", "WhatsApp message, chat, or call", mapOf("action" to ("STRING" to "send|open_chat|voice_call|video_call|delete_last"), "contact_name" to ("STRING" to "Contact/number"), "message" to ("STRING" to "Text")), listOf("action"))
+        addTool("call_contact", "Place phone call", mapOf("contact_name" to ("STRING" to "Contact/number")), listOf("contact_name"))
+        addTool("device_control", "Deep phone control: calls, SMS/OTP, notifications, toggles, lock, recents, alarm, awake, torch blink, finder ring, app info, downloads, share photo, math, settings", mapOf("action" to ("STRING" to "answer_call|end_call|speaker_on|speaker_off|read_call_log|read_recent_sms|read_last_otp|clear_notifications|read_notifications|clear_app_notifications|flashlight_on|flashlight_off|torch_blink_on|torch_blink_off|ring_finder|keep_screen_on|keep_screen_off|alarm_dismiss|alarm_snooze|brightness|volume|volume_up|volume_down|mute|ring_silent|ring_vibrate|ring_normal|dnd_on|dnd_off|toggle_wifi|toggle_bluetooth|toggle_mobile_data|toggle_hotspot|toggle_airplane|toggle_location|toggle_dark_mode|toggle_battery_saver|toggle_eye_comfort|toggle_auto_rotate|toggle_screen_record|toggle_nfc|auto_rotate_on|auto_rotate_off|screen_timeout|screenshot|lock_screen|clear_recents|split_screen|power_menu|open_settings|open_app_info|open_downloads|share_last_photo|copy_clipboard|read_clipboard|calculate|battery|storage|health|screen_time"), "value" to ("STRING" to "Optional number, app name, expression, settings page, or text")), listOf("action"))
+        addTool("alarm_timer_reminder", "Set alarm, timer, or reminder", mapOf("type" to ("STRING" to "alarm|timer|reminder"), "title" to ("STRING" to "Label"), "hour" to ("INTEGER" to "0-23"), "minute" to ("INTEGER" to "0-59"), "duration_seconds" to ("INTEGER" to "Seconds or reminder minutes*60")), listOf("type"))
+        addTool("screen_automation", "Deep UI automation: read screen text, auto-scroll reels, inspect, tap, long-press, double-tap, type, scroll, swipe, tiles, keys", mapOf("action" to ("STRING" to "read_screen_text|auto_scroll_start|auto_scroll_stop|inspect|click|long_press|double_tap|type|scroll|swipe|toggle_tile|clear_recents|back|home|recents|notifications|quick_settings|dismiss_shade|lock_screen|split_screen|power_dialog"), "target_name" to ("STRING" to "Label, tile name, or hint"), "text" to ("STRING" to "Text to type"), "element_id" to ("INTEGER" to "Element ID or auto-scroll seconds"), "direction" to ("STRING" to "up|down|left|right"), "x" to ("INTEGER" to "0-1000"), "y" to ("INTEGER" to "0-1000")), listOf("action"))
+        addTool("memory_action", "Save, list, or forget personal memories", mapOf("action" to ("STRING" to "save|get|forget"), "content" to ("STRING" to "Fact or keyword"), "category" to ("STRING" to "Category")), listOf("action"))
+        addTool("expense_action", "Log INR expense or get summary", mapOf("action" to ("STRING" to "log|summary"), "amount" to ("STRING" to "INR"), "category" to ("STRING" to "Food|Travel|Bills|General"), "note" to ("STRING" to "Note")), listOf("action"))
+        addTool("habit_action", "Log or check daily habits", mapOf("action" to ("STRING" to "log|status"), "habit_name" to ("STRING" to "Habit"), "count" to ("INTEGER" to "Count")), listOf("action"))
+        addTool("get_weather", "Live weather", mapOf("city" to ("STRING" to "City")))
+        addTool("get_daily_briefing", "Daily weather, reminders, habits & news")
+        addTool("run_routine", "Run saved voice routine", mapOf("routine_name" to ("STRING" to "Routine name")), listOf("routine_name"))
+        addTool("personal_os_action", "Delayed sleep timer, SMS, Maps nav, Calendar, reply notif, SOS, Driving HUD, standby, complete", mapOf("action" to ("STRING" to "schedule_delayed_action|send_sms|navigate_maps|add_calendar_event|reply_notification|trigger_sos|open_driving_hud|go_to_background|complete_task"), "target" to ("STRING" to "Contact, destination, or delay seconds"), "text" to ("STRING" to "Message, delayed action (media_pause|flashlight_off|ring_silent|dnd_on|lock_screen|auto_scroll_stop), or summary")), listOf("action"))
 
         return arr
     }
@@ -433,10 +447,12 @@ class GeminiLiveClient(
         private const val TAG = "GeminiLiveClient"
 
         suspend fun testApiKey(apiKey: String): Triple<Boolean, Long, String> = withContext(Dispatchers.IO) {
-            if (apiKey.isBlank()) return@withContext Triple(false, -1L, "API key is empty")
-            val http = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
+            val clean = apiKey.trim()
+            if (clean.isBlank()) return@withContext Triple(false, -1L, "API key is empty")
+            val http = OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build()
             val req = Request.Builder()
-                .url("${GeminiConstants.MODELS_REST_URL}?key=${apiKey.trim()}")
+                .url("${GeminiConstants.MODELS_REST_URL}?key=$clean")
+                .header("x-goog-api-key", clean)
                 .get()
                 .build()
             val t0 = System.currentTimeMillis()
@@ -444,9 +460,13 @@ class GeminiLiveClient(
                 http.newCall(req).execute().use { resp ->
                     val ping = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     if (resp.isSuccessful) {
-                        Triple(true, ping, "Connected! Gemini Live API verified (${ping} ms).")
+                        Triple(true, ping, "Connected! Gemini API key verified ($ping ms). Live Voice & Chat ready!")
                     } else {
-                        Triple(false, ping, "HTTP ${resp.code}: Invalid key or quota restriction.")
+                        val err = try {
+                            JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
+                                .getAsJsonObject("error")?.get("message")?.asString
+                        } catch (_: Exception) { null }
+                        Triple(false, ping, "HTTP ${resp.code}: ${err ?: "Invalid key or quota restriction."}")
                     }
                 }
             } catch (e: Exception) {

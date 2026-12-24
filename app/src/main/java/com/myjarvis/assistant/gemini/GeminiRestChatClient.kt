@@ -35,6 +35,112 @@ object GeminiRestChatClient {
         "gemini-2.0-flash"
     )
 
+    private fun buildRestUrl(apiKey: String, model: String, action: String, extraQuery: String = ""): String {
+        val cleanKey = apiKey.trim()
+        return "https://generativelanguage.googleapis.com/v1beta/models/$model:$action?key=$cleanKey$extraQuery"
+    }
+
+    private fun buildPostRequest(url: String, apiKey: String, bodyJson: String): Request {
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        return Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey.trim())
+            .post(bodyJson.toRequestBody(mediaType))
+            .build()
+    }
+
+    private fun attachFastGenerationConfig(payload: JsonObject, model: String): JsonObject {
+        val copy = payload.deepCopy()
+        if (model.contains("2.5")) {
+            val gc = copy.getAsJsonObject("generationConfig") ?: JsonObject()
+            gc.add("thinkingConfig", JsonObject().apply {
+                addProperty("thinkingBudget", 0)
+            })
+            copy.add("generationConfig", gc)
+        }
+        return copy
+    }
+
+    suspend fun sendMessageStream(
+        prefs: JarvisPreferences,
+        memoryDb: MemoryDatabase,
+        userText: String,
+        history: List<ChatTurn>,
+        codeMode: Boolean,
+        attachedImageJpeg: ByteArray? = null,
+        onPartial: suspend (String) -> Unit
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val apiKey = prefs.geminiApiKey
+        if (apiKey.isBlank()) {
+            return@withContext false to "No Gemini API Key configured. Add your free Google AI Studio (AIzaSy...) or Vertex Express (AQ.) key in Settings → Gemini Live API & Model."
+        }
+        val basePayload = buildPayload(prefs, memoryDb, userText, history, codeMode, attachedImageJpeg)
+        var lastError = "Gemini API request failed."
+
+        for (model in REST_MODELS) {
+            val payload = attachFastGenerationConfig(basePayload, model)
+            val url = buildRestUrl(apiKey, model, "streamGenerateContent", "&alt=sse")
+            val req = buildPostRequest(url, apiKey, payload.toString())
+            try {
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty()
+                        lastError = "HTTP ${resp.code}: ${extractErrorMessage(errBody)}"
+                        // Fallback retry without thinkingConfig if endpoint rejected it
+                        if (resp.code == 400 && errBody.contains("thinking", ignoreCase = true)) {
+                            val retryReq = buildPostRequest(url, apiKey, basePayload.toString())
+                            http.newCall(retryReq).execute().use { retryResp ->
+                                if (retryResp.isSuccessful) {
+                                    val sb2 = StringBuilder()
+                                    retryResp.body?.charStream()?.buffered()?.use { r ->
+                                        var line: String?
+                                        while (r.readLine().also { line = it } != null) {
+                                            val l = line!!.trim()
+                                            if (l.startsWith("data:")) {
+                                                val j = l.removePrefix("data:").trim()
+                                                if (j.isNotEmpty() && j != "[DONE]") {
+                                                    extractReplyText(j)?.let { d -> sb2.append(d); onPartial(sb2.toString()) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    val full2 = sb2.toString().trim()
+                                    if (full2.isNotEmpty()) return@withContext true to full2
+                                }
+                            }
+                        }
+                    } else {
+                        val reader = resp.body?.charStream()?.buffered()
+                        val sb = StringBuilder()
+                        if (reader != null) {
+                            var line: String?
+                            while (reader.readLine().also { line = it } != null) {
+                                val l = line!!.trim()
+                                if (l.startsWith("data:")) {
+                                    val jsonPart = l.removePrefix("data:").trim()
+                                    if (jsonPart.isNotEmpty() && jsonPart != "[DONE]") {
+                                        val delta = extractReplyText(jsonPart)
+                                        if (!delta.isNullOrEmpty()) {
+                                            sb.append(delta)
+                                            onPartial(sb.toString())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val full = sb.toString().trim()
+                        if (full.isNotEmpty()) {
+                            return@withContext true to full
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                lastError = "Network error: ${e.message}"
+            }
+        }
+        false to lastError
+    }
+
     suspend fun sendMessage(
         prefs: JarvisPreferences,
         memoryDb: MemoryDatabase,
@@ -45,20 +151,16 @@ object GeminiRestChatClient {
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val apiKey = prefs.geminiApiKey
         if (apiKey.isBlank()) {
-            return@withContext false to "No Gemini API Key configured. Add your free Google AI Studio key in Settings → Gemini Live API & Model."
+            return@withContext false to "No Gemini API Key configured. Add your Google AI Studio (AIzaSy...) or Vertex Express (AQ.) key in Settings → Gemini Live API & Model."
         }
 
-        val payload = buildPayload(prefs, memoryDb, userText, history, codeMode, attachedImageJpeg)
-        val bodyStr = payload.toString()
-        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val basePayload = buildPayload(prefs, memoryDb, userText, history, codeMode, attachedImageJpeg)
 
         var lastError = "Gemini API request failed."
         for (model in REST_MODELS) {
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-            val req = Request.Builder()
-                .url(url)
-                .post(bodyStr.toRequestBody(mediaType))
-                .build()
+            val payload = attachFastGenerationConfig(basePayload, model)
+            val url = buildRestUrl(apiKey, model, "generateContent")
+            val req = buildPostRequest(url, apiKey, payload.toString())
             try {
                 http.newCall(req).execute().use { resp ->
                     val respText = resp.body?.string().orEmpty()
@@ -104,12 +206,12 @@ object GeminiRestChatClient {
                 })
             })
         }
-        val mediaType = "application/json; charset=utf-8".toMediaType()
         for (model in REST_MODELS) {
-            val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
-                .post(payload.toString().toRequestBody(mediaType))
-                .build()
+            val req = buildPostRequest(
+                buildRestUrl(apiKey, model, "generateContent"),
+                apiKey,
+                attachFastGenerationConfig(payload, model).toString()
+            )
             try {
                 http.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
@@ -121,6 +223,135 @@ object GeminiRestChatClient {
             }
         }
         false to "Translation failed. Check internet & API key."
+    }
+
+    suspend fun runQuickPrompt(
+        prefs: JarvisPreferences,
+        instruction: String,
+        content: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val apiKey = prefs.geminiApiKey
+        if (apiKey.isBlank()) {
+            return@withContext false to "Add your Gemini API key in Settings first."
+        }
+        val payload = JsonObject().apply {
+            add("contents", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    add("parts", JsonArray().apply {
+                        add(JsonObject().apply { addProperty("text", "$instruction\n\n$content") })
+                    })
+                })
+            })
+        }
+        for (model in REST_MODELS) {
+            val req = buildPostRequest(
+                buildRestUrl(apiKey, model, "generateContent"),
+                apiKey,
+                attachFastGenerationConfig(payload, model).toString()
+            )
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        extractReplyText(body)?.let { return@withContext true to it }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        false to "Request failed. Check internet & Gemini API key."
+    }
+
+    suspend fun analyzeDocumentImage(
+        prefs: JarvisPreferences,
+        imageJpeg: ByteArray,
+        scanMode: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val apiKey = prefs.geminiApiKey
+        if (apiKey.isBlank()) {
+            return@withContext false to "Add your Gemini API key in Settings → Gemini Live API & Model first."
+        }
+        val prompt = """
+            Analyze this scanned image in mode: $scanMode.
+            Return ONLY valid raw JSON (no markdown fences, no commentary) with exact keys:
+            {
+              "docType": "RECEIPT" or "CONTACT" or "EVENT" or "NOTE",
+              "title": "Short descriptive title",
+              "summary": "2-3 concise bullet points or clean summary",
+              "extractedText": "Full clean readable OCR text",
+              "amount": 0,
+              "category": "Food" or "Travel" or "Bills" or "Shopping" or "General",
+              "contactName": "",
+              "phone": "",
+              "reminderTitle": "",
+              "reminderMinutes": 60
+            }
+            If it is a bill/receipt/UPI screenshot, set docType="RECEIPT" and extract the total numeric amount in INR.
+            If it is a visiting card or phone number, set docType="CONTACT" and fill contactName & phone.
+            If it is an event/ticket/deadline notice, set docType="EVENT" and fill reminderTitle.
+            Otherwise set docType="NOTE".
+        """.trimIndent()
+
+        val payload = JsonObject().apply {
+            add("contents", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    add("parts", JsonArray().apply {
+                        add(JsonObject().apply {
+                            add("inlineData", JsonObject().apply {
+                                addProperty("mimeType", "image/jpeg")
+                                addProperty("data", Base64.encodeToString(imageJpeg, Base64.NO_WRAP))
+                            })
+                        })
+                        add(JsonObject().apply { addProperty("text", prompt) })
+                    })
+                })
+            })
+        }
+        var lastError = "Document scan failed."
+        for (model in REST_MODELS) {
+            val req = buildPostRequest(
+                buildRestUrl(apiKey, model, "generateContent"),
+                apiKey,
+                attachFastGenerationConfig(payload, model).toString()
+            )
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        extractReplyText(body)?.let { return@withContext true to it }
+                    } else {
+                        lastError = "HTTP ${resp.code}: ${extractErrorMessage(body)}"
+                    }
+                }
+            } catch (e: Exception) {
+                lastError = "Network error: ${e.message}"
+            }
+        }
+        false to lastError
+    }
+
+    suspend fun draftMessage(
+        prefs: JarvisPreferences,
+        channel: String,
+        tone: String,
+        language: String,
+        recipient: String,
+        idea: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val instruction = """
+            You are JARVIS Communication Studio helping ${prefs.preferredUserName}.
+            Draft a ready-to-send $channel message.
+            Tone: $tone
+            Language: $language
+            Recipient: ${recipient.ifBlank { "Not specified" }}
+            Format strictly as:
+            SUBJECT: <short subject line if email/leave app, otherwise brief title>
+            ---
+            <ready to send message body with proper greetings and sign-off as ${prefs.preferredUserName}>
+        """.trimIndent()
+        runQuickPrompt(prefs, instruction, "User's idea / context:\n$idea")
     }
 
     private fun buildPayload(

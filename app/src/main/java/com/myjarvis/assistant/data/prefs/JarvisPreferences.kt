@@ -61,9 +61,16 @@ class JarvisPreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_CUSTOM_GATEWAY, value.trim()).apply()
 
     var geminiModel: String
-        get() = prefs.getString(KEY_MODEL, GeminiConstants.DEFAULT_MODEL)
-            ?: GeminiConstants.DEFAULT_MODEL
-        set(value) = prefs.edit().putString(KEY_MODEL, value.trim()).apply()
+        get() {
+            val saved = prefs.getString(KEY_MODEL, GeminiConstants.DEFAULT_MODEL)
+                ?: GeminiConstants.DEFAULT_MODEL
+            // Auto-migrate legacy 09-2025 preview to faster 12-2025 native audio model once
+            return if (saved == "models/gemini-2.5-flash-native-audio-preview-09-2025" && !prefs.getBoolean("migrated_12_2025", false)) {
+                prefs.edit().putString(KEY_MODEL, GeminiConstants.DEFAULT_MODEL).putBoolean("migrated_12_2025", true).apply()
+                GeminiConstants.DEFAULT_MODEL
+            } else saved
+        }
+        set(value) = prefs.edit().putString(KEY_MODEL, value.trim()).putBoolean("migrated_12_2025", true).apply()
 
     var voiceName: String
         get() = prefs.getString(KEY_VOICE, GeminiVoice.AOEDE.id) ?: GeminiVoice.AOEDE.id
@@ -182,6 +189,67 @@ class JarvisPreferences(context: Context) {
         get() = prefs.getString(KEY_ROUTINES_JSON, null)
         set(value) = prefs.edit().putString(KEY_ROUTINES_JSON, value).apply()
 
+    var focusSessionsCount: Int
+        get() = prefs.getInt(KEY_FOCUS_SESSIONS, 0)
+        set(value) = prefs.edit().putInt(KEY_FOCUS_SESSIONS, value).apply()
+
+    var focusTotalMinutes: Int
+        get() = prefs.getInt(KEY_FOCUS_MINUTES, 0)
+        set(value) = prefs.edit().putInt(KEY_FOCUS_MINUTES, value).apply()
+
+    // v5.0 Upgrades: Private Vault, SOS Guardian, Driving HUD, Battery Guardian
+    var vaultPinHash: String
+        get() = securePrefs.getString(KEY_VAULT_PIN_HASH, "")?.trim().orEmpty()
+        set(value) = securePrefs.edit().putString(KEY_VAULT_PIN_HASH, value.trim()).apply()
+
+    var vaultAesKeyB64: String
+        get() = securePrefs.getString(KEY_VAULT_AES_KEY, "")?.trim().orEmpty()
+        set(value) = securePrefs.edit().putString(KEY_VAULT_AES_KEY, value.trim()).apply()
+
+    var vaultBiometricEnabled: Boolean
+        get() = prefs.getBoolean(KEY_VAULT_BIOMETRIC, true)
+        set(value) = prefs.edit().putBoolean(KEY_VAULT_BIOMETRIC, value).apply()
+
+    var sosCustomMessage: String
+        get() = prefs.getString(
+            KEY_SOS_MESSAGE,
+            "EMERGENCY! I need immediate help. Please check my live GPS location:"
+        ) ?: "EMERGENCY! I need immediate help. Please check my live GPS location:"
+        set(value) = prefs.edit().putString(KEY_SOS_MESSAGE, value.trim()).apply()
+
+    var sosAutoSiren: Boolean
+        get() = prefs.getBoolean(KEY_SOS_SIREN, true)
+        set(value) = prefs.edit().putBoolean(KEY_SOS_SIREN, value).apply()
+
+    var sosAutoStrobe: Boolean
+        get() = prefs.getBoolean(KEY_SOS_STROBE, true)
+        set(value) = prefs.edit().putBoolean(KEY_SOS_STROBE, value).apply()
+
+    var drivingHomeAddress: String
+        get() = prefs.getString(KEY_DRIVING_HOME, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_DRIVING_HOME, value.trim()).apply()
+
+    var drivingWorkAddress: String
+        get() = prefs.getString(KEY_DRIVING_WORK, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_DRIVING_WORK, value.trim()).apply()
+
+    var drivingAutoReplyText: String
+        get() = prefs.getString(KEY_DRIVING_REPLY, "I'm driving right now, will call you back shortly.")
+            ?: "I'm driving right now, will call you back shortly."
+        set(value) = prefs.edit().putString(KEY_DRIVING_REPLY, value.trim()).apply()
+
+    var batteryGuardianEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BATT_GUARD_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_BATT_GUARD_ENABLED, value).apply()
+
+    var batteryChargeLimitPct: Int
+        get() = prefs.getInt(KEY_BATT_CHARGE_LIMIT, 85)
+        set(value) = prefs.edit().putInt(KEY_BATT_CHARGE_LIMIT, value.coerceIn(70, 100)).apply()
+
+    var batteryLowAlertPct: Int
+        get() = prefs.getInt(KEY_BATT_LOW_LIMIT, 20)
+        set(value) = prefs.edit().putInt(KEY_BATT_LOW_LIMIT, value.coerceIn(10, 35)).apply()
+
     fun clearAllSettings() {
         prefs.edit().clear().apply()
         securePrefs.edit().clear().apply()
@@ -219,5 +287,19 @@ class JarvisPreferences(context: Context) {
         private const val KEY_OFFLINE_FAST_PATH = "offline_fast_path_enabled"
         private const val KEY_NOTIF_READER = "notification_reader_enabled"
         private const val KEY_ROUTINES_JSON = "custom_routines_json"
+        private const val KEY_FOCUS_SESSIONS = "focus_sessions_count"
+        private const val KEY_FOCUS_MINUTES = "focus_total_minutes"
+        private const val KEY_VAULT_PIN_HASH = "vault_pin_hash"
+        private const val KEY_VAULT_AES_KEY = "vault_aes_key_b64"
+        private const val KEY_VAULT_BIOMETRIC = "vault_biometric_enabled"
+        private const val KEY_SOS_MESSAGE = "sos_custom_message"
+        private const val KEY_SOS_SIREN = "sos_auto_siren"
+        private const val KEY_SOS_STROBE = "sos_auto_strobe"
+        private const val KEY_DRIVING_HOME = "driving_home_address"
+        private const val KEY_DRIVING_WORK = "driving_work_address"
+        private const val KEY_DRIVING_REPLY = "driving_auto_reply_text"
+        private const val KEY_BATT_GUARD_ENABLED = "battery_guardian_enabled"
+        private const val KEY_BATT_CHARGE_LIMIT = "battery_charge_limit_pct"
+        private const val KEY_BATT_LOW_LIMIT = "battery_low_alert_pct"
     }
 }

@@ -14,6 +14,13 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.myjarvis.assistant.JarvisApp
 import com.myjarvis.assistant.core.JarvisRuntimeState
 import com.myjarvis.assistant.data.model.GeminiConstants
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class JarvisAccessibilityService : AccessibilityService() {
 
@@ -34,6 +41,8 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var lastNodes: List<UiNodeSummary> = emptyList()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var autoScrollJob: Job? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -74,8 +83,67 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopAutoScroll()
         if (instance === this) instance = null
         JarvisRuntimeState.setAccessibilityActive(false)
+    }
+
+    fun startAutoScroll(intervalSeconds: Int = 12, direction: String = "down"): String {
+        stopAutoScroll()
+        val secs = intervalSeconds.coerceIn(4, 90)
+        autoScrollJob = serviceScope.launch {
+            while (isActive) {
+                delay(secs * 1000L)
+                scrollScreen(direction)
+            }
+        }
+        return "Auto-scroll started (every ${secs}s, scrolling $direction). Say 'stop auto scroll' anytime."
+    }
+
+    fun stopAutoScroll(): Boolean {
+        val wasRunning = autoScrollJob?.isActive == true
+        autoScrollJob?.cancel()
+        autoScrollJob = null
+        return wasRunning
+    }
+
+    fun extractAllVisibleText(maxChars: Int = 3500): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active screen window available."
+        val pkg = root.packageName?.toString().orEmpty()
+        if (JarvisApp.instance.prefs.privacyShieldEnabled && pkg in GeminiConstants.SENSITIVE_PACKAGES) {
+            return false to "Privacy Shield blocked reading sensitive banking/payment app ($pkg)."
+        }
+        val lines = LinkedHashSet<String>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 24 || lines.size >= 140) return
+            val t = node.text?.toString()?.trim().orEmpty()
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (t.length >= 2) lines.add(t)
+            else if (d.length >= 3) lines.add(d)
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+            }
+        }
+        walk(root, 0)
+        if (lines.isEmpty()) return false to "No readable text found on the current screen."
+        val joined = lines.joinToString("\n").take(maxChars)
+        return true to "Screen text ($pkg):\n$joined"
+    }
+
+    fun tryAnswerOrEndCall(answer: Boolean): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val labels = if (answer) listOf("Answer", "Accept", "Pick up") else listOf("End call", "Decline", "Reject", "Hang up")
+        for (l in labels) {
+            val n = findNodeByLabel(root, l)
+            if (n != null) {
+                val ok = performClickUpTree(n) || run {
+                    val r = Rect(); n.getBoundsInScreen(r)
+                    tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                }
+                if (ok) return true
+            }
+        }
+        return false
     }
 
     fun inspectScreen(): Pair<String, List<UiNodeSummary>> {
@@ -231,7 +299,11 @@ class JarvisAccessibilityService : AccessibilityService() {
             "recents" -> GLOBAL_ACTION_RECENTS
             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
             "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+            "power_dialog", "power_menu" -> GLOBAL_ACTION_POWER_DIALOG
+            "split_screen" -> GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN
+            "lock_screen", "lock" -> if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) GLOBAL_ACTION_LOCK_SCREEN else return false
             "screenshot" -> if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) GLOBAL_ACTION_TAKE_SCREENSHOT else return false
+            "dismiss_shade" -> if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE else GLOBAL_ACTION_BACK
             else -> return false
         }
         return performGlobalAction(action)
@@ -241,6 +313,216 @@ class JarvisAccessibilityService : AccessibilityService() {
         return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
             performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
         } else false
+    }
+
+    fun lockScreenAction(): Boolean {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        } else false
+    }
+
+    fun longPressElement(
+        elementId: Int? = null,
+        targetName: String? = null,
+        xNorm: Int? = null,
+        yNorm: Int? = null
+    ): Pair<Boolean, String> {
+        val dm = resources.displayMetrics
+        var px: Float? = null
+        var py: Float? = null
+        if (elementId != null) {
+            lastNodes.firstOrNull { it.id == elementId }?.let {
+                px = it.bounds.centerX().toFloat()
+                py = it.bounds.centerY().toFloat()
+            }
+        }
+        if (px == null && !targetName.isNullOrBlank()) {
+            val root = rootInActiveWindow
+            val node = if (root != null) findNodeByLabel(root, targetName) else null
+            if (node != null) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                px = r.centerX().toFloat()
+                py = r.centerY().toFloat()
+            }
+        }
+        if (px == null && xNorm != null && yNorm != null) {
+            px = (xNorm.coerceIn(0, 1000) / 1000f) * dm.widthPixels
+            py = (yNorm.coerceIn(0, 1000) / 1000f) * dm.heightPixels
+        }
+        if (px == null || py == null) return false to "Could not locate element to long-press"
+        val path = Path().apply { moveTo(px!!, py!!) }
+        val stroke = GestureDescription.StrokeDescription(path, 0, 720)
+        val ok = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        return ok to if (ok) "Long-pressed target" else "Long-press gesture failed"
+    }
+
+    fun doubleTapCoordinates(xNorm: Int, yNorm: Int): Boolean {
+        val dm = resources.displayMetrics
+        val px = (xNorm.coerceIn(0, 1000) / 1000f) * dm.widthPixels
+        val py = (yNorm.coerceIn(0, 1000) / 1000f) * dm.heightPixels
+        tapCoordinates(px, py)
+        Thread.sleep(90)
+        return tapCoordinates(px, py)
+    }
+
+    fun swipeNormalized(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 300L): Boolean {
+        val dm = resources.displayMetrics
+        val path = Path().apply {
+            moveTo((x1.coerceIn(0, 1000) / 1000f) * dm.widthPixels, (y1.coerceIn(0, 1000) / 1000f) * dm.heightPixels)
+            lineTo((x2.coerceIn(0, 1000) / 1000f) * dm.widthPixels, (y2.coerceIn(0, 1000) / 1000f) * dm.heightPixels)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(80L, 1200L))
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    fun clearRecentsApps(): Pair<Boolean, String> {
+        performGlobalAction(GLOBAL_ACTION_RECENTS)
+        Thread.sleep(650)
+        val root = rootInActiveWindow ?: return false to "Recents screen not accessible"
+        val labels = listOf("Close all", "Clear all", "Close", "Clear", "Dismiss all")
+        for (lbl in labels) {
+            val node = findNodeByLabel(root, lbl)
+            if (node != null) {
+                val ok = performClickUpTree(node) || run {
+                    val r = Rect(); node.getBoundsInScreen(r)
+                    tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                }
+                if (ok) return true to "Closed all background apps."
+            }
+        }
+        return false to "Opened Recents, but 'Close all' button was not found."
+    }
+
+    fun clearNotificationsViaShade(): Pair<Boolean, String> {
+        performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+        Thread.sleep(600)
+        val root = rootInActiveWindow ?: return false to "Notification shade not accessible"
+        val labels = listOf("Clear all", "Clear notifications", "Dismiss all", "Clear")
+        for (lbl in labels) {
+            val node = findNodeByLabel(root, lbl)
+            if (node != null) {
+                val ok = performClickUpTree(node) || run {
+                    val r = Rect(); node.getBoundsInScreen(r)
+                    tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                }
+                if (ok) {
+                    Thread.sleep(250)
+                    pressGlobalKey("dismiss_shade")
+                    return true to "Cleared all notifications from notification shade."
+                }
+            }
+        }
+        pressGlobalKey("dismiss_shade")
+        return false to "No clearable notifications found."
+    }
+
+    fun toggleQuickSettingTile(tileKey: String): Pair<Boolean, String> {
+        val candidates = when (tileKey.lowercase()) {
+            "wifi", "wi-fi" -> listOf("Wi-Fi", "WiFi", "Internet", "WLAN")
+            "bluetooth" -> listOf("Bluetooth")
+            "mobile_data", "data" -> listOf("Mobile data", "Cellular data", "Data")
+            "hotspot" -> listOf("Personal hotspot", "Hotspot", "Wi-Fi hotspot")
+            "airplane", "flight" -> listOf("Airplane mode", "Aeroplane mode", "Flight mode")
+            "location", "gps" -> listOf("Location", "GPS")
+            "auto_rotate", "rotate" -> listOf("Auto-rotate", "Auto rotate", "Rotation", "Portrait")
+            "dark_mode", "dark" -> listOf("Dark mode", "Dark theme")
+            "battery_saver", "power_saving" -> listOf("Power saving", "Battery saver", "Power saving mode")
+            "eye_comfort", "night_light" -> listOf("Eye comfort", "Night light", "Reading mode")
+            "screen_record", "record_screen" -> listOf("Screen recording", "Screen record")
+            "nfc" -> listOf("NFC")
+            "mute", "silent" -> listOf("Mute", "Silent", "Ring", "Vibrate")
+            else -> listOf(tileKey)
+        }
+        performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        Thread.sleep(650)
+        var root = rootInActiveWindow
+        for (attempt in 0..1) {
+            if (root != null) {
+                for (name in candidates) {
+                    val node = findNodeByLabel(root, name)
+                    if (node != null) {
+                        val clicked = performClickUpTree(node) || run {
+                            val r = Rect(); node.getBoundsInScreen(r)
+                            tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                        }
+                        if (clicked) {
+                            Thread.sleep(350)
+                            pressGlobalKey("dismiss_shade")
+                            return true to "Toggled Quick Setting '$name'."
+                        }
+                    }
+                }
+            }
+            if (attempt == 0) {
+                // Swipe to second page of Quick Settings tiles
+                swipeNormalized(820, 420, 180, 420, 260)
+                Thread.sleep(450)
+                root = rootInActiveWindow
+            }
+        }
+        pressGlobalKey("dismiss_shade")
+        return false to "Quick Settings tile '$tileKey' was not found on the control panel."
+    }
+
+    fun triggerCameraCapture(wantFront: Boolean, isVideo: Boolean = false): Pair<Boolean, String> {
+        Thread.sleep(1350)
+        var root = rootInActiveWindow
+        // If user asked for selfie and camera opened on rear lens, try switching to front lens
+        if (wantFront && root != null) {
+            val switchLabels = listOf("Switch to front", "Front camera", "Switch camera", "Flip camera")
+            val rearHint = findNodeByLabel(root, "Switch to front") ?: findNodeByLabel(root, "Front camera")
+            if (rearHint != null) {
+                performClickUpTree(rearHint)
+                Thread.sleep(1000)
+                root = rootInActiveWindow
+            } else {
+                // Check if camera already mentions rear vs front; if "Switch to rear" is present, we're already on front!
+                val alreadyFront = findNodeByLabel(root, "Switch to rear") != null ||
+                    findNodeByLabel(root, "Back camera") != null
+                if (!alreadyFront) {
+                    for (lbl in switchLabels) {
+                        val sw = findNodeByLabel(root, lbl)
+                        if (sw != null) {
+                            performClickUpTree(sw)
+                            Thread.sleep(1000)
+                            root = rootInActiveWindow
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // Now tap the Shutter / Record button
+        if (root != null) {
+            val shutterLabels = if (isVideo) {
+                listOf("Start recording", "Record video", "Shutter", "Record", "Capture")
+            } else {
+                listOf("Shutter", "Take photo", "Capture", "Photo", "Camera button")
+            }
+            for (lbl in shutterLabels) {
+                val btn = findNodeByLabel(root, lbl)
+                if (btn != null) {
+                    val ok = performClickUpTree(btn) || run {
+                        val r = Rect(); btn.getBoundsInScreen(r)
+                        tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                    }
+                    if (ok) {
+                        return true to if (isVideo) "Started video recording!" else if (wantFront) "Selfie captured and saved to Gallery!" else "Photo captured and saved to Gallery!"
+                    }
+                }
+            }
+        }
+
+        // Fallback: tap standard bottom-center shutter button coordinates
+        val dm = resources.displayMetrics
+        val ok = tapCoordinates(dm.widthPixels * 0.5f, dm.heightPixels * 0.84f)
+        return ok to if (ok) {
+            if (isVideo) "Triggered video capture!" else if (wantFront) "Selfie clicked!" else "Photo clicked!"
+        } else {
+            "Camera opened, tap shutter to capture."
+        }
     }
 
     fun youtubeAction(action: String): Pair<Boolean, String> {

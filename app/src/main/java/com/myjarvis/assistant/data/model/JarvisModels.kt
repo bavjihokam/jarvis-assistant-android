@@ -135,16 +135,18 @@ data class TaskProgressState(
 object GeminiConstants {
     const val WS_BASE_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    const val VERTEX_WS_BASE_URL =
+        "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
     const val MODELS_REST_URL =
         "https://generativelanguage.googleapis.com/v1beta/models"
 
     val AVAILABLE_MODELS = listOf(
-        "models/gemini-2.5-flash-native-audio-preview-09-2025",
         "models/gemini-2.5-flash-native-audio-preview-12-2025",
+        "models/gemini-2.5-flash-native-audio-preview-09-2025",
         "models/gemini-2.0-flash-live-001",
         "models/gemini-2.0-flash-exp"
     )
-    const val DEFAULT_MODEL = "models/gemini-2.5-flash-native-audio-preview-09-2025"
+    const val DEFAULT_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
 
     val WAKE_PHRASES = listOf(
         "jarvis",

@@ -17,6 +17,11 @@ import com.myjarvis.assistant.JarvisApp
 import com.myjarvis.assistant.automation.accessibility.JarvisAccessibilityService
 import com.myjarvis.assistant.data.prefs.JarvisPreferences
 import com.myjarvis.assistant.data.routines.RoutineRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,7 +71,116 @@ class LocalFastPathRouter(
         val q = rawInput.trim().lowercase()
         if (q.isEmpty()) return null
 
-        // 0. Direct voice reply to last incoming notification
+        // 0. Emergency SOS Offline Voice Trigger
+        if (Regex("\\b(stop sos|cancel sos|sos band|siren band)\\b").containsMatchIn(q)) {
+            SosEngine.stopSos(context)
+            return "Emergency SOS siren and strobe stopped."
+        }
+        if (Regex("\\b(jarvis sos|emergency sos|trigger sos|sos mode|help me emergency)\\b").containsMatchIn(q)) {
+            return SosEngine.triggerSos(context, startAlerts = true)
+        }
+
+        // 0b. Driving HUD Mode Launch
+        if (Regex("\\b(driving mode|driving hud|car mode|bike mode)\\b").containsMatchIn(q)) {
+            val i = Intent(context, com.myjarvis.assistant.ui.driving.DrivingHudActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(i)
+            return "Launched JARVIS Driving Hands-Free HUD."
+        }
+
+        // 0c. Voice Habit Logging & Status ("jarvis workout done", "drank water", "aaj ki habits")
+        if (Regex("\\b(aaj ki habits|my habits|habit status|habits progress)\\b").containsMatchIn(q)) {
+            val today = com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()
+            return JarvisApp.instance.memoryDb.getTodayHabitsSummary(today)
+        }
+        val habitDone = Regex("(?:mark\\s+)?(water|paani|workout|exercise|reading|coding|meditation|walk)\\s*(?:done|complete|completed|ho gaya|pi liya|kar liya)").find(q)
+            ?: Regex("(?:drank|completed|finished|done)\\s+(water|paani|workout|exercise|reading|coding|meditation|walk)").find(q)
+        if (habitDone != null) {
+            val rawName = habitDone.groupValues[1].let { if (it == "paani") "water" else it }
+            val today = com.myjarvis.assistant.ui.habits.HabitDateHelper.todayKey()
+            val (_, msg) = JarvisApp.instance.memoryDb.logHabitByName(rawName, today, 1)
+            return msg
+        }
+
+        // 0d. Full Device Health / RAM / Battery Temp Check
+        if (Regex("\\b(device health|system health|ram status|ram usage|battery temp|battery temperature)\\b").containsMatchIn(q)) {
+            return BatteryGuardianMonitor.buildVoiceHealthSummary(context)
+        }
+
+        // 0d2. Deep Offline Phone Controls (v5.1.0): Notifications, Lock, Recents, Ringer, Quick Tiles
+        if (Regex("\\b(clear notifications?|notification clear|notifications? hatao|saari notifications? clear|dismiss notifications?)\\b").containsMatchIn(q)) {
+            val (_, msg) = JarvisNotificationListenerService.clearAllNotifications()
+            return msg
+        }
+        if (Regex("\\b(read notifications?|kya notification|notifications? padho|mere notifications?)\\b").containsMatchIn(q)) {
+            return JarvisNotificationListenerService.getActiveNotificationsSummary()
+        }
+        if (Regex("\\b(lock screen|phone lock|screen lock karo|lock my phone)\\b").containsMatchIn(q)) {
+            val ok = JarvisAccessibilityService.instance?.lockScreenAction() == true
+            return if (ok) "Locked phone screen." else "Enable Accessibility Service to lock screen."
+        }
+        if (Regex("\\b(close all apps|clear recents|background apps? band|saare apps? band)\\b").containsMatchIn(q)) {
+            val (_, msg) = JarvisAccessibilityService.instance?.clearRecentsApps()
+                ?: (false to "Enable Accessibility Service to close background apps.")
+            return msg
+        }
+        if (Regex("\\b(silent mode|phone silent|ring silent)\\b").containsMatchIn(q)) {
+            return try {
+                (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode = AudioManager.RINGER_MODE_SILENT
+                "Phone set to Silent mode."
+            } catch (_: Exception) { "Grant DND access for Silent mode." }
+        }
+        if (Regex("\\b(vibrate mode|phone vibrate)\\b").containsMatchIn(q)) {
+            (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode = AudioManager.RINGER_MODE_VIBRATE
+            return "Phone set to Vibrate mode."
+        }
+        if (Regex("\\b(ring mode|normal mode|sound normal|unmute phone)\\b").containsMatchIn(q)) {
+            (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode = AudioManager.RINGER_MODE_NORMAL
+            return "Phone set to Normal Ring mode."
+        }
+        if (Regex("\\b(take selfie|selfie lo|selfie kheecho|front camera selfie)\\b").containsMatchIn(q)) {
+            val i = Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+            context.startActivity(i)
+            val (_, msg) = JarvisAccessibilityService.instance?.triggerCameraCapture(wantFront = true)
+                ?: (true to "Opened Front Camera!")
+            return msg
+        }
+
+        // 0d3. v5.2.0 Deep Controls: Auto-Scroll Reels/Shorts, Sleep Timer / Delayed Action, Offline Math
+        if (Regex("\\b(stop auto\\s*scroll|auto\\s*scroll band|auto\\s*scroll off|scroll band)\\b").containsMatchIn(q)) {
+            JarvisAccessibilityService.instance?.stopAutoScroll()
+            return "Auto-scroll stopped."
+        }
+        if (Regex("\\b(auto\\s*scroll|reel scroll|shorts? scroll)\\b").containsMatchIn(q)) {
+            val sec = Regex("(\\d+)\\s*(?:sec|second)").find(q)?.groupValues?.get(1)?.toIntOrNull() ?: 12
+            val acc = JarvisAccessibilityService.instance
+                ?: return "Enable Accessibility Service for hands-free auto-scroll."
+            return acc.startAutoScroll(sec, "down")
+        }
+        val sleepMatch = Regex("(?:after|in)\\s+(\\d+)\\s*(min|minute|sec|second)s?\\s+(?:stop music|pause music|band|off|silent|lock)").find(q)
+            ?: Regex("(\\d+)\\s*(min|minute|sec|second)s?\\s+(?:baad|ke baad)\\s+(.+)").find(q)
+        if (sleepMatch != null) {
+            val n = sleepMatch.groupValues[1].toLongOrNull() ?: 5L
+            val isMin = sleepMatch.groupValues[2].startsWith("m")
+            val delaySec = (if (isMin) n * 60L else n).coerceIn(5L, 7200L)
+            val actionTag = when {
+                q.contains("torch") || q.contains("flash") -> "flashlight_off"
+                q.contains("silent") -> "ring_silent"
+                q.contains("lock") -> "lock_screen"
+                q.contains("scroll") -> "auto_scroll_stop"
+                else -> "media_pause"
+            }
+            scheduleDelayedSystemAction(context, delaySec, actionTag)
+            return "Scheduled '$actionTag' after $n ${if (isMin) "minute(s)" else "second(s)"}."
+        }
+        tryOfflineMath(q)?.let { return it }
+
+        // 0e. Direct voice reply to last incoming notification
         val replyMatch = Regex("^(?:jarvis\\s+)?reply\\s+(?:saying\\s+|that\\s+)?(.+)$").find(q)
         if (replyMatch != null && JarvisNotificationListenerService.lastIncoming != null) {
             val msg = rawInput.trim().substring(replyMatch.range.first).replace(Regex("(?i)^(?:jarvis\\s+)?reply\\s+(?:saying\\s+|that\\s+)?"), "").trim()
@@ -206,6 +320,13 @@ class LocalFastPathRouter(
             return getStorageSummary()
         }
 
+        // 6b. Screen Time / App Usage Check
+        if (Regex("\\b(screen time|kitni der chalaya|app usage|usage stats)\\b").containsMatchIn(q)) {
+            val appHit = listOf("instagram", "youtube", "whatsapp", "chrome", "spotify", "telegram", "facebook")
+                .firstOrNull { q.contains(it) }
+            return com.myjarvis.assistant.ui.usage.ScreenTimeHelper.buildVoiceSummary(context, appHit)
+        }
+
         // 7. Time & Date
         if (Regex("\\b(what time|current time|time kya|samay|kitne baje)\\b").containsMatchIn(q)) {
             val t = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
@@ -291,6 +412,78 @@ class LocalFastPathRouter(
     }
 
     companion object {
+        private val delayedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun scheduleDelayedSystemAction(context: Context, delaySeconds: Long, action: String) {
+            val appCtx = context.applicationContext
+            delayedScope.launch {
+                delay(delaySeconds.coerceIn(3L, 10800L) * 1000L)
+                when (action.lowercase()) {
+                    "flashlight_off" -> try {
+                        val cm = appCtx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                        cm.cameraIdList.firstOrNull {
+                            cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        }?.let { cm.setTorchMode(it, false) }
+                    } catch (_: Exception) {}
+                    "ring_silent" -> try {
+                        (appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode = AudioManager.RINGER_MODE_SILENT
+                    } catch (_: Exception) {}
+                    "dnd_on" -> try {
+                        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                        if (nm.isNotificationPolicyAccessGranted) {
+                            nm.setInterruptionFilter(android.app.NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                        }
+                    } catch (_: Exception) {}
+                    "lock_screen" -> JarvisAccessibilityService.instance?.lockScreenAction()
+                    "auto_scroll_stop" -> JarvisAccessibilityService.instance?.stopAutoScroll()
+                    else -> dispatchMediaKey(appCtx, KeyEvent.KEYCODE_MEDIA_PAUSE)
+                }
+            }
+        }
+
+        fun tryOfflineMath(q: String): String? {
+            // Percentage: "18 percent of 4500" or "4500 ka 18 percent"
+            val pctEn = Regex("(\\d+(?:\\.\\d+)?)\\s*(?:%|percent)\\s+of\\s+(\\d+(?:\\.\\d+)?)").find(q)
+            if (pctEn != null) {
+                val p = pctEn.groupValues[1].toDoubleOrNull() ?: return null
+                val total = pctEn.groupValues[2].toDoubleOrNull() ?: return null
+                return "$p% of $total is ${"%.2f".format(total * p / 100.0).trimEnd('0').trimEnd('.')}."
+            }
+            val pctHi = Regex("(\\d+(?:\\.\\d+)?)\\s+ka\\s+(\\d+(?:\\.\\d+)?)\\s*(?:%|percent|pratishat)").find(q)
+            if (pctHi != null) {
+                val total = pctHi.groupValues[1].toDoubleOrNull() ?: return null
+                val p = pctHi.groupValues[2].toDoubleOrNull() ?: return null
+                return "$total ka $p% hai ${"%.2f".format(total * p / 100.0).trimEnd('0').trimEnd('.')}."
+            }
+            // Basic arithmetic: "125 * 48", "500 + 275", "1000 divided by 8"
+            val arith = Regex("(\\d+(?:\\.\\d+)?)\\s*(\\+|-|\\*|/|x|into|plus|minus|divided by)\\s*(\\d+(?:\\.\\d+)?)").find(q)
+            if (arith != null) {
+                val a = arith.groupValues[1].toDoubleOrNull() ?: return null
+                val op = arith.groupValues[2]
+                val b = arith.groupValues[3].toDoubleOrNull() ?: return null
+                val res = when (op) {
+                    "+", "plus" -> a + b
+                    "-", "minus" -> a - b
+                    "*", "x", "into" -> a * b
+                    "/", "divided by" -> if (b != 0.0) a / b else return "Cannot divide by zero."
+                    else -> return null
+                }
+                return "Result: ${"%.2f".format(res).trimEnd('0').trimEnd('.')}."
+            }
+            // Unit conversions: km <-> miles, kg <-> lbs
+            val km = Regex("(\\d+(?:\\.\\d+)?)\\s*km\\s+(?:to|in)\\s+miles?").find(q)
+            if (km != null) {
+                val v = km.groupValues[1].toDoubleOrNull() ?: return null
+                return "$v km = ${"%.2f".format(v * 0.621371)} miles."
+            }
+            val kg = Regex("(\\d+(?:\\.\\d+)?)\\s*kg\\s+(?:to|in)\\s+(?:lb|lbs|pounds?)").find(q)
+            if (kg != null) {
+                val v = kg.groupValues[1].toDoubleOrNull() ?: return null
+                return "$v kg = ${"%.2f".format(v * 2.20462)} lbs."
+            }
+            return null
+        }
+
         fun dispatchMediaKey(context: Context, keyCode: Int) {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))

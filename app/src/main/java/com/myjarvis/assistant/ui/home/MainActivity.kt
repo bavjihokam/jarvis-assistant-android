@@ -169,12 +169,41 @@ import com.myjarvis.assistant.ui.theme.LocalJarvisPalette
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.speech.tts.TextToSpeech
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.EnhancedEncryption
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.Newspaper
+import androidx.compose.material.icons.rounded.QueryStats
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.runtime.DisposableEffect
+import com.myjarvis.assistant.automation.DailyBriefingData
+import com.myjarvis.assistant.automation.DailyBriefingEngine
 import com.myjarvis.assistant.automation.RoutineScheduler
+import com.myjarvis.assistant.ui.battery.BatteryHealthActivity
+import com.myjarvis.assistant.ui.clipboard.ClipboardActivity
+import com.myjarvis.assistant.ui.composer.ComposerActivity
+import com.myjarvis.assistant.ui.contacts.ContactAliasActivity
+import com.myjarvis.assistant.ui.driving.DrivingHudActivity
+import com.myjarvis.assistant.ui.focus.FocusActivity
+import com.myjarvis.assistant.ui.habits.HabitsActivity
 import com.myjarvis.assistant.ui.ledger.LedgerActivity
+import com.myjarvis.assistant.ui.memos.VoiceMemoActivity
+import com.myjarvis.assistant.ui.scanner.DocumentScannerActivity
+import com.myjarvis.assistant.ui.sos.SosGuardianActivity
 import com.myjarvis.assistant.ui.translator.TranslatorActivity
+import com.myjarvis.assistant.ui.usage.UsageStatsActivity
+import com.myjarvis.assistant.ui.vault.PrivateVaultActivity
 import com.myjarvis.assistant.ui.voice.VoiceEnrollmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -320,6 +349,7 @@ private fun JarvisRootShell(
     var showThemeSheet by remember { mutableStateOf(false) }
     var showIdentityDialog by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
+    var showBriefingDialog by remember { mutableStateOf(false) }
     var refreshLocal by remember { mutableIntStateOf(0) }
 
     val state by JarvisRuntimeState.state.collectAsState()
@@ -412,6 +442,10 @@ private fun JarvisRootShell(
         AppIdentityDialog(context = context, onDismiss = { showIdentityDialog = false })
     }
 
+    if (showBriefingDialog) {
+        DailyBriefingDialog(onDismiss = { showBriefingDialog = false })
+    }
+
     if (showEditNameDialog) {
         var tempName by remember { mutableStateOf(prefs.preferredUserName) }
         AlertDialog(
@@ -481,7 +515,8 @@ private fun JarvisRootShell(
                     onOpenLanguage = { showLanguageDialog = true },
                     onOpenTheme = { showThemeSheet = true },
                     onOpenIdentity = { showIdentityDialog = true },
-                    onEditName = { showEditNameDialog = true }
+                    onEditName = { showEditNameDialog = true },
+                    onOpenBriefing = { showBriefingDialog = true }
                 )
                 3 -> UpdatesTabScreen()
             }
@@ -1235,6 +1270,7 @@ private fun ChatTabScreen(
     }
 
     val latestJarvis by JarvisRuntimeState.lastJarvisText.collectAsState()
+    var streamingReply by remember { mutableStateOf("") }
     LaunchedEffect(latestJarvis) {
         turns = db.getChatHistory(120, activeSessionId)
     }
@@ -1263,19 +1299,26 @@ private fun ChatTabScreen(
             }
         }
 
-        // 2. Pure Direct Gemini REST API (NO FreeLLMAPI, NO Ollama!)
+        // 2. Pure Direct Gemini REST SSE Streaming (zero thinking delay, live token stream)
         sending = true
+        streamingReply = ""
         val historySnapshot = turns
         scope.launch {
-            val (_, reply) = GeminiRestChatClient.sendMessage(
+            val (_, reply) = GeminiRestChatClient.sendMessageStream(
                 prefs = prefs,
                 memoryDb = db,
                 userText = txt,
                 history = historySnapshot,
                 codeMode = codeMode,
-                attachedImageJpeg = imgBytes
+                attachedImageJpeg = imgBytes,
+                onPartial = { partial ->
+                    withContext(Dispatchers.Main) {
+                        streamingReply = partial
+                    }
+                }
             )
             db.addChatTurn("jarvis", reply, activeSessionId)
+            streamingReply = ""
             turns = db.getChatHistory(120, activeSessionId)
             sending = false
         }
@@ -1376,13 +1419,39 @@ private fun ChatTabScreen(
             }
             if (sending) {
                 item {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(8.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = p.accent)
-                        Text("Jarvis is writing...", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textSecondary)
+                    if (streamingReply.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Start
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = p.cardBg,
+                                border = BorderStroke(1.dp, p.accent.copy(alpha = 0.55f)),
+                                modifier = Modifier.fillMaxWidth(0.88f)
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Text(
+                                        text = "Jarvis • Live",
+                                        fontFamily = JarvisSerif,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = p.accent
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    RichChatMessageBody(text = streamingReply, context = context)
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = p.accent)
+                            Text("Jarvis is responding...", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textSecondary)
+                        }
                     }
                 }
             }
@@ -1585,7 +1654,8 @@ fun SettingsTabScreen(
     onOpenLanguage: () -> Unit,
     onOpenTheme: () -> Unit,
     onOpenIdentity: () -> Unit,
-    onEditName: () -> Unit
+    onEditName: () -> Unit,
+    onOpenBriefing: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = JarvisApp.instance.prefs
@@ -1831,6 +1901,98 @@ fun SettingsTabScreen(
         }
 
         Spacer(modifier = Modifier.height(18.dp))
+        JarvisSectionHeader("Personal OS Suite (v5.0)")
+        JarvisCard(padding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+            JarvisSettingsRow(
+                icon = Icons.Rounded.DocumentScanner,
+                title = "Smart Bill & Doc Scanner",
+                subtitle = "Gemini Vision OCR → 1-tap Expense, Contact & Notes",
+                badge = "NEW",
+                badgeGreen = true,
+                onClick = { context.startActivity(Intent(context, DocumentScannerActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Shield,
+                title = "Emergency SOS Guardian",
+                subtitle = "Offline GPS SMS beacon, loud siren & flashlight strobe",
+                onClick = { context.startActivity(Intent(context, SosGuardianActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.DirectionsCar,
+                title = "Driving & Bike HUD Mode",
+                subtitle = "Live GPS speedometer, giant mic, media deck & 1-tap nav",
+                onClick = { context.startActivity(Intent(context, DrivingHudActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.LocalFireDepartment,
+                title = "Daily Habits & Streaks",
+                subtitle = "Voice-loggable habits with 7-day visual heatmap",
+                onClick = { context.startActivity(Intent(context, HabitsActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.EditNote,
+                title = "AI Message & Email Composer",
+                subtitle = "Tone-aware WhatsApp, Email & Leave Application drafter",
+                onClick = { context.startActivity(Intent(context, ComposerActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.EnhancedEncryption,
+                title = "Biometric Private Vault",
+                subtitle = "Fingerprint/PIN locked AES-256 local safe (zero AI leak)",
+                onClick = { context.startActivity(Intent(context, PrivateVaultActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.BatteryChargingFull,
+                title = "Battery Guardian & Device Health",
+                subtitle = "Live thermals, charge limit voice alert, RAM & storage",
+                showDivider = false,
+                onClick = { context.startActivity(Intent(context, BatteryHealthActivity::class.java)) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+        JarvisSectionHeader("Productivity & Wellbeing (v4.0)")
+        JarvisCard(padding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Newspaper,
+                title = "Daily AI Spoken Briefing",
+                subtitle = "Live weather, reminders, spending, battery & top headlines",
+                onClick = onOpenBriefing
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Timer,
+                title = "Focus / Pomodoro Companion",
+                subtitle = "Circular study timer with auto DND & streak counter",
+                onClick = { context.startActivity(Intent(context, FocusActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.GraphicEq,
+                title = "Voice Memos & AI Summaries",
+                subtitle = "Dictate lectures or ideas → Gemini takeaways & action items",
+                onClick = { context.startActivity(Intent(context, VoiceMemoActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.Contacts,
+                title = "Contact Aliases & Speed Dial",
+                subtitle = "Map nicknames (Mummy, Bhai, Boss) for accurate voice calls",
+                onClick = { context.startActivity(Intent(context, ContactAliasActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.QueryStats,
+                title = "Screen Time & App Usage",
+                subtitle = "Today's app usage breakdown & voice screen-time queries",
+                onClick = { context.startActivity(Intent(context, UsageStatsActivity::class.java)) }
+            )
+            JarvisSettingsRow(
+                icon = Icons.Rounded.ContentPaste,
+                title = "Smart Clipboard History",
+                subtitle = "Recent copied items with 1-tap Summarize, Translate & Grammar Fix",
+                showDivider = false,
+                onClick = { context.startActivity(Intent(context, ClipboardActivity::class.java)) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
         JarvisSectionHeader("Appearance & Security")
         JarvisCard(padding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
             JarvisSettingsRow(
@@ -1878,15 +2040,19 @@ fun SettingsTabScreen(
 private fun UpdatesTabScreen() {
     val p = LocalJarvisPalette.current
     val items = listOf(
-        Triple("SHARE TO JARVIS", "Analyze photos, PDFs & text from any app", "Tap Share → JARVIS from Gallery, WhatsApp, Chrome, or Files to instantly summarize, translate, or explain documents and images."),
-        Triple("MULTI-CHAT & BACKUP", "Saved chat sessions & 1-tap JSON backup", "Switch between multiple conversations in the Chat drawer and export/restore all Memories, Reminders, Expenses, and Routines."),
-        Triple("HOME WIDGETS", "4×2 HUD & 1×1 Mini Orb widgets", "Add JARVIS directly to your Android home screen for instant 1-tap Wake Mic, Chat, or offline Torch control."),
-        Triple("UNIVERSAL MEDIA", "0.1s offline Play, Pause, Next & Previous", "Control Spotify, YouTube, Reels, or any music app by voice instantly — zero internet required."),
-        Triple("AUTO-ROUTINES", "Scheduled time & low-battery triggers", "Schedule routines to run automatically at a daily time (e.g. 23:00 Good Night) or whenever battery drops below 15%."),
-        Triple("REMINDERS & LEDGER", "Scheduled reminders & INR expense log", "Log expenses by voice (\"250 rupaye chai par kharch huye\") or schedule real Android reminder alarms."),
-        Triple("LIVE TRANSLATOR", "Real-time 15-language voice interpreter", "Speak in Hindi, English, Telugu, Tamil, or 11+ more languages and hear instant spoken translation."),
-        Triple("OFFLINE FAST-PATH", "0.2s zero-latency local commands", "Torch, volume, brightness, open app, battery, time, alarm, timer, and screenshot execute locally in milliseconds — even offline."),
-        Triple("CAMERA VISION", "Real-world live camera eye", "Stream live rear or front camera frames directly to Gemini Live so JARVIS can see and explain real objects, books, or problems.")
+        Triple("DOC & BILL SCANNER", "Gemini Vision OCR with 1-tap smart actions", "Snap any receipt, UPI bill, visiting card, or handwritten page to auto-log expenses, save contacts, or set reminders."),
+        Triple("SOS GUARDIAN", "100% offline emergency GPS SMS, siren & strobe", "Say \"Jarvis SOS\" or tap the SOS shield to send your live Google Maps location & battery level to emergency guardians."),
+        Triple("DRIVING HUD", "Big-button dark cockpit with live GPS speed", "Hands-free car & bike mode featuring a live km/h speedometer, giant mic orb, offline media deck, and 1-tap navigation."),
+        Triple("HABITS & STREAKS", "Voice-loggable daily habits with 7-day heatmap", "Track Water, Workout, Reading, or custom habits by voice (\"Jarvis workout done\") — synced into your Morning Briefing."),
+        Triple("AI COMPOSER STUDIO", "Tone-aware WhatsApp, Email & Leave drafter", "Dictate your idea, choose tone & language, and send polished drafts to WhatsApp or Gmail in 1 tap."),
+        Triple("PRIVATE VAULT", "AES-256-GCM local safe locked by Fingerprint/PIN", "Store Wi-Fi keys, ID notes, and private secrets completely offline with zero AI or cloud exposure."),
+        Triple("BATTERY GUARDIAN", "Live thermals, RAM/Storage & charge limit alert", "Monitors battery temperature, voltage, and speaks an unplug alert when your target charge limit (e.g. 85%) is reached."),
+        Triple("DAILY BRIEFING", "1-tap spoken weather, tasks, habits & news digest", "Hear your live weather, pending reminders, daily spending, habits, device health, and top India headlines in one briefing."),
+        Triple("FOCUS POMODORO", "Deep work timer with auto DND & streaks", "25/5 Pomodoro and 50/10 Deep Work circular ring timer that mutes distractions automatically."),
+        Triple("VOICE MEMOS", "Dictate lectures → Gemini bullet summaries", "Capture voice notes and extract structured takeaways and action items with 1 tap."),
+        Triple("CONTACT ALIASES", "Custom nicknames for calls & WhatsApp", "Map Mummy, Papa, Bhai, or Boss directly to phone numbers for 100% accurate voice dialing and WhatsApp."),
+        Triple("SCREEN TIME GUARD", "Today's app usage & wellbeing stats", "Ask JARVIS \"Aaj maine Instagram kitni der chalaya?\" or inspect today's top apps."),
+        Triple("SMART CLIPBOARD", "Local copy history with Gemini quick actions", "1-tap Summarize, Translate, Fix Grammar, or Save to Memory on any copied text.")
     )
 
     Column(
@@ -2203,6 +2369,78 @@ private fun AppIdentityDialog(context: Context, onDismiss: () -> Unit) {
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("Close", fontFamily = JarvisSerif, color = p.accent, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun DailyBriefingDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val p = LocalJarvisPalette.current
+    var data by remember { mutableStateOf<DailyBriefingData?>(null) }
+    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
+
+    DisposableEffect(Unit) {
+        val engine = TextToSpeech(context.applicationContext) { st ->
+            if (st == TextToSpeech.SUCCESS) tts?.language = Locale.getDefault()
+        }
+        tts = engine
+        onDispose {
+            try { engine.stop(); engine.shutdown() } catch (_: Exception) {}
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        data = DailyBriefingEngine.generate(context)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = p.cardBg,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text("JARVIS Daily Briefing", fontFamily = JarvisSerif, fontSize = 21.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+        },
+        text = {
+            val b = data
+            if (b == null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent)
+                    Text("Compiling weather, reminders & headlines...", fontFamily = JarvisSerif, fontSize = 14.sp, color = p.textSecondary)
+                }
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(b.dateLine, fontFamily = JarvisSerif, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.accent)
+                    Text("• ${b.weatherLine}", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textPrimary)
+                    Text("• ${b.remindersLine}", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textPrimary)
+                    Text("• ${b.expensesLine}", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textPrimary)
+                    Text("• ${b.deviceLine}", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textSecondary)
+                    if (b.headlines.isNotEmpty()) {
+                        HorizontalDivider(color = p.border.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 4.dp))
+                        Text("TOP HEADLINES", fontFamily = JarvisSerif, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.accent)
+                        b.headlines.forEach { h ->
+                            Text("• $h", fontFamily = JarvisSerif, fontSize = 13.sp, color = p.textPrimary, lineHeight = 18.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                data?.let {
+                    tts?.speak(it.spokenScript, TextToSpeech.QUEUE_FLUSH, null, "briefing_speak")
+                }
+            }) {
+                Text("Speak Aloud", fontFamily = JarvisSerif, color = p.accent, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", fontFamily = JarvisSerif, color = p.textSecondary)
             }
         }
     )
